@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node test/game.test.js && node test/room.test.js",
+    "test": "node test/game.test.js && node test/room.test.js && node test/fun.test.js",
     "balance": "node test/balance.js"
   },
   "engines": {

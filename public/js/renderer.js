@@ -47,11 +47,16 @@ function resize() {
 window.addEventListener('resize', resize);
 resize();
 
-HG.tileToScreen = (tx, ty) => {
+const is3d = () => !!(HG.gl && HG.gl.on && built3d);
+let built3d = null; // 3D 세계를 만든 판의 열쇠
+HG.tileToScreen = (tx, ty, h) => {
+  if (is3d()) return HG.gl.toScreen(tx, ty, h);
   const z = HG.camera.zoom;
   return { x: window.innerWidth / 2 + (tx - HG.camera.x) * z, y: window.innerHeight / 2 + (ty - HG.camera.y) * z };
 };
-HG.screenToTile = (sx, sy) => {
+// flat: 끌기·확대의 기준점처럼 언덕 높이에 흔들리면 안 되는 계산
+HG.screenToTile = (sx, sy, flat) => {
+  if (is3d()) return HG.gl.toTile(sx, sy, flat);
   const z = HG.camera.zoom;
   return { x: (sx - window.innerWidth / 2) / z + HG.camera.x, y: (sy - window.innerHeight / 2) / z + HG.camera.y };
 };
@@ -443,21 +448,28 @@ function stepUnits(g, dt, now) {
     const d = HG.unitPos(id, u);
     // 항공기는 목표 없이 떠 있을 때 상공을 선회한다 (서버 위치 주변 시각 효과)
     let ux = u.x, uy = u.y;
-    if (u.t === 'air' && !u.g) {
+    const flying = !!(HG.C.UNITS[u.t] || {}).flying;
+    if (flying && !u.g) {
       const ph = now / 1800 + hash(id.length, u.o, 9) * 10;
       ux += Math.cos(ph) * 0.9; uy += Math.sin(ph) * 0.9;
     }
     const dx = ux - d.x, dy = uy - d.y;
     const dist = Math.hypot(dx, dy);
     if (dist > 8) { d.x = ux; d.y = uy; d.trail.length = 0; continue; }
-    const k = Math.min(1, dt * (u.t === 'air' ? 3.5 : 2.2));
+    const k = Math.min(1, dt * (flying ? 3.5 : 2.2));
+    d.moving = dist > 0.05;
+    // 사격 중이면 상대를, 아니면 진행 방향을 본다
+    const aim = d.firing && d.face !== undefined && !flying ? d.face : dist > 0.02 ? Math.atan2(dy, dx) : d.ang;
+    const turn = ((aim - d.ang + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+    d.ang += turn * Math.min(1, dt * 6);
+    d.turn = (d.turn || 0) * 0.9 + turn * 0.1;
     if (dist > 0.02) {
-      d.ang += ((Math.atan2(dy, dx) - d.ang + Math.PI * 3) % (Math.PI * 2) - Math.PI) * Math.min(1, dt * 6);
       d.x += dx * k; d.y += dy * k;
       if (!d.trail.length || Math.hypot(d.trail[d.trail.length - 1].x - d.x, d.trail[d.trail.length - 1].y - d.y) > 0.25) d.trail.push({ x: d.x, y: d.y, t: now });
     }
     while (d.trail.length && now - d.trail[0].t > 1400) d.trail.shift();
     // 피격 불꽃: 병력이 줄었을 때
+    if (is3d()) { d.lastS = u.s; continue; } // 불꽃·연기는 3D 쪽에서 그린다
     if (u.s < d.lastS - 0.5) for (let i = 0; i < 3; i++) particles.push({ kind: 'dot', x: d.x + (Math.random() - 0.5) * 0.5, y: d.y + (Math.random() - 0.5) * 0.5, vx: (Math.random() - 0.5) * 2, vy: -Math.random() * 2, t: 0, life: 0.4, col: '#ffd27a', r: 0.05 });
     d.lastS = u.s;
     // 손상 연기
@@ -499,7 +511,7 @@ function spawnFx(id, f) {
     for (let i = 0; i < 14; i++) particles.push({ kind: 'smoke', x: f.x + (Math.random() - 0.5) * 1.5, y: f.y, t: -i * 0.15, life: 5, huge: true });
   }
 }
-HG.flashOrder = (x, y) => { particles.push({ kind: 'ring', x, y, t: 0, life: 0.7, col: '#5eead4', w: 2 }); particles.push({ kind: 'ring', x, y, t: -0.2, life: 0.7, col: '#5eead4', w: 1 }); };
+HG.flashOrder = (x, y) => { if (is3d()) { const y0 = HG.gl.world.G.ground(x, y) + 0.05; HG.gl.fx.ring(x, y0, y, 1.1, 0.7, [0.3, 1, 0.85], 1.2); HG.gl.fx.ring(x, y0, y, 0.6, 0.9, [0.3, 1, 0.85], 1); return; } particles.push({ kind: 'ring', x, y, t: 0, life: 0.7, col: '#5eead4', w: 2 }); particles.push({ kind: 'ring', x, y, t: -0.2, life: 0.7, col: '#5eead4', w: 1 }); };
 
 function drawParticles(dt) {
   const z = HG.camera.zoom;
@@ -532,7 +544,7 @@ function drawParticles(dt) {
 }
 
 /* ================================================================== 메인 */
-let lastFrame = performance.now();
+let lastFrame = performance.now(), splash = null;
 let centered = false;
 function frame(now) {
   requestAnimationFrame(frame);
@@ -542,8 +554,20 @@ function frame(now) {
   if (!S || S.phase === 'lobby' || !S.game || document.getElementById('screen-game').classList.contains('hidden')) { centered = false; HG.cameraReady = false; return; }
   const g = S.game;
   const key = g.map.w + 'x' + g.map.h + ':' + (g.map.seed || 0) + ':' + S.roomId; // 같은 방에서 새 판이 열리면(시드 변경) 지형을 다시 그린다
-  if (terrainKey !== key || !terrainCv) { terrainCv = buildTerrain(g.map); terrainKey = key; terrCv = null; HG.terrDirty = true; }
-  if (HG.terrDirty) { buildTerritory(g); buildMini(g); HG.terrDirty = false; }
+  if (HG.gl && HG.gl.on) {
+    if (built3d !== key) {
+      // 세계를 만드는 동안(1초 안팎) 화면이 멈추므로 안내를 먼저 한 프레임 보여 준다
+      if (splash !== key) { splash = key; built3d = null; drawSplash(); return; }
+      try { HG.gl.build(g); built3d = key; HG.terrDirty = false; buildMini(g); }
+      catch (e) { console.error('3D 초기화 실패 — 2D 로 전환', e); HG.gl.on = false; built3d = null; document.getElementById('gl').style.display = 'none'; }
+      lastFrame = performance.now();
+    }
+    if (HG.terrDirty && built3d) { HG.gl.territory(g); buildMini(g); HG.terrDirty = false; }
+  }
+  if (!is3d()) {
+    if (terrainKey !== key || !terrainCv) { terrainCv = buildTerrain(g.map); terrainKey = key; terrCv = null; HG.terrDirty = true; }
+    if (HG.terrDirty) { buildTerritory(g); buildMini(g); HG.terrDirty = false; }
+  }
   if (!centered) {
     if (!(HG.restoreCamera && HG.restoreCamera(S.roomId, g.t))) {
       const me = HG.myNation();
@@ -558,9 +582,17 @@ function frame(now) {
   HG.camera.y = Math.max(-5, Math.min(g.map.h + 5, HG.camera.y));
 
   stepUnits(g, dt, now);
-  for (const [id, f] of Object.entries(g.fx || {})) spawnFx(id, f);
-
   const W = window.innerWidth, H = window.innerHeight, z = HG.camera.zoom;
+  if (is3d()) {
+    // 서버 시각은 1초마다 오므로 그 사이를 이어 계산한다 (태풍·운석 위치용)
+    const gt = g.t + Math.min(1.5, (Date.now() - HG.lastStateAt) / 1000) * (S.speed === undefined ? 1 : S.speed);
+    HG.gl.frame(g, now, dt, gt);
+    ctx.clearRect(0, 0, W, H);
+    drawOverlay3d(g, now, gt);
+    drawMinimap(g);
+    return;
+  }
+  for (const [id, f] of Object.entries(g.fx || {})) spawnFx(id, f);
   ctx.fillStyle = '#0d1f33'; // 지도 밖은 먼바다 색 (수도가 모서리에 있어도 검게 비지 않게)
   ctx.fillRect(0, 0, W, H);
 
@@ -587,6 +619,108 @@ function frame(now) {
   vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.5)');
   ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
   drawMinimap(g);
+}
+
+function drawSplash() {
+  const W = window.innerWidth, H = window.innerHeight;
+  const bg = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.7);
+  bg.addColorStop(0, '#16304a'); bg.addColorStop(1, '#070d18');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.fillStyle = '#eef4ff'; ctx.font = `700 22px ${FONT()}`; ctx.fillText('세계를 만드는 중…', W / 2, H / 2);
+  ctx.fillStyle = '#8fa6c6'; ctx.font = `13px ${FONT()}`; ctx.fillText('산맥을 올리고 도시를 세우고 있습니다', W / 2, H / 2 + 26);
+}
+
+/* ================================================================== 3D 위에 얹는 표시 (이름표·체력·선택) */
+const pill = (x, y, w, h, r) => { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); };
+function drawOverlay3d(g, now, gt) {
+  const z = HG.camera.zoom, W = window.innerWidth, H = window.innerHeight, me = HG.myNation(), font = FONT();
+  const G = HG.gl.world.G, sel = HG.selected;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+  drawSelect3d(g, now, G);
+  drawCrisis3d(g, now, gt, G);
+  // ---- 도시 이름표
+  const wonders = {};
+  for (const [id, p] of Object.entries(g.projects || {})) if (p.d && p.c) wonders[p.c] = (wonders[p.c] || '') + (HG.C.PROJECTS[id] || {}).icon;
+  const fs = Math.max(10, Math.min(15, 7 + z * 0.26));
+  for (const c of g.cities) {
+    const s = HG.tileToScreen(c.x, c.y + 0.75 + c.size * 0.2, G.ground(c.x, c.y));
+    if (s.x < -90 || s.y < -40 || s.x > W + 90 || s.y > H + 60) continue;
+    const n = HG.nationByIdx(c.o), cap = n && n.capital === c.id, col = n ? n.color : '#a7b0be';
+    const hurt = c.hp < c.maxHp || c.cap;
+    if (z < 11 && !cap && !hurt && c.size < 2) { ctx.fillStyle = col; ctx.strokeStyle = 'rgba(0,0,0,0.6)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(s.x, s.y, 3, 0, 7); ctx.fill(); ctx.stroke(); continue; }
+    ctx.font = `${cap ? 700 : 600} ${fs}px ${font}`;
+    const label = (cap ? '★ ' : '') + c.name + (wonders[c.id] ? ' ' + wonders[c.id] : ''), tw = ctx.measureText(label).width + 16, h = fs + 8;
+    ctx.fillStyle = 'rgba(8,12,22,0.72)'; pill(s.x - tw / 2, s.y, tw, h, h / 2); ctx.fill();
+    ctx.strokeStyle = col; ctx.lineWidth = cap ? 2 : 1.3; ctx.stroke();
+    ctx.fillStyle = cap ? '#ffe08a' : '#f3f6ff'; ctx.fillText(label, s.x, s.y + fs + 2);
+    if (hurt) {
+      const r = Math.max(0, c.hp / c.maxHp), bw = Math.max(44, tw * 0.8);
+      ctx.fillStyle = 'rgba(0,0,0,0.7)'; pill(s.x - bw / 2, s.y + h + 3, bw, 5, 2.5); ctx.fill();
+      ctx.fillStyle = r > 0.5 ? '#4ade80' : r > 0.2 ? '#fbbf24' : '#f87171'; if (r > 0.02) { pill(s.x - bw / 2, s.y + h + 3, bw * r, 5, 2.5); ctx.fill(); }
+      if (c.cap) { ctx.font = `700 11px ${font}`; ctx.fillStyle = '#fff'; ctx.strokeStyle = HG.colorOf(c.cap.by); ctx.lineWidth = 4; ctx.strokeText(`점령 ${c.cap.p}%`, s.x, s.y + h + 21); ctx.fillText(`점령 ${c.cap.p}%`, s.x, s.y + h + 21); }
+    }
+    if (c.unrest > 0 && z > 12) { ctx.font = `600 10px ${font}`; ctx.fillStyle = '#ffb38a'; ctx.fillText(`저항 ${c.unrest}초`, s.x, s.y - 4); }
+  }
+  // ---- 부대 표식
+  const bs = Math.max(13, Math.min(22, 9 + z * 0.33));
+  for (const id in g.units) {
+    const u = g.units[id], p = HG.unitPos(id, u), D = HG.C.UNITS[u.t], n = HG.nationByIdx(u.o);
+    const F = (window.HG_GL.FORM[u.t] || {}).y || 0, big = u.t === 'titan' ? 1.3 : 0.62;
+    const s = HG.tileToScreen(p.x, p.y, Math.max(0, G.ground(p.x, p.y)) + F * Math.min(1.25, Math.max(1, 26 / z)) + (D.flying ? 0.35 : big * Math.max(1, Math.min(1.9, 26 / z))));
+    if (s.x < -30 || s.y < -30 || s.x > W + 30 || s.y > H + 30) continue;
+    const w = bs * 1.25, x = s.x - w / 2, y = s.y - bs - 4, on = sel && sel.kind === 'unit' && sel.id === id;
+    ctx.fillStyle = 'rgba(6,9,16,0.55)'; pill(x - 1.5, y - 1.5, w + 3, bs + 7.5, 5); ctx.fill();
+    const gd = ctx.createLinearGradient(0, y, 0, y + bs); gd.addColorStop(0, n ? n.color : '#888'); gd.addColorStop(1, 'rgba(10,14,24,0.95)');
+    ctx.fillStyle = gd; pill(x, y, w, bs, 4); ctx.fill();
+    ctx.strokeStyle = on ? '#fff' : u.f ? `rgba(255,${120 + 80 * Math.sin(now / 110)},60,0.95)` : 'rgba(255,255,255,0.28)'; ctx.lineWidth = on ? 2.2 : u.f ? 1.8 : 1; ctx.stroke();
+    ctx.save(); ctx.translate(s.x, y + bs / 2); (ICONS[u.t] || ICONS[D.fam] || ICONS.inf)(ctx, 0, 0, bs * 0.82, '#f8faff'); ctx.restore();
+    ctx.fillStyle = 'rgba(0,0,0,0.75)'; ctx.fillRect(x, y + bs + 1.5, w, 3);
+    ctx.fillStyle = u.s > 60 ? '#4ade80' : u.s > 30 ? '#fbbf24' : '#f87171'; ctx.fillRect(x, y + bs + 1.5, w * (u.s / 100), 3);
+    if (me && u.o === me.idx && z > 14) { ctx.fillStyle = { attack: '#f87171', defend: '#60a5fa', expand: '#4ade80', manual: '#fbbf24' }[u.m] || '#fff'; ctx.strokeStyle = 'rgba(0,0,0,0.7)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(x + w, y, 3.4, 0, 7); ctx.fill(); ctx.stroke(); }
+  }
+  if (HG.gl.fx.flash > 0) { ctx.fillStyle = `rgba(255,246,224,${Math.min(1, HG.gl.fx.flash)})`; ctx.fillRect(0, 0, W, H); }
+}
+// 땅 위에 누운 원 (원근에 맞게)
+function groundRing(x, y, r, G) {
+  ctx.beginPath();
+  for (let i = 0; i <= 40; i++) { const a = (i / 40) * Math.PI * 2, px = x + Math.cos(a) * r, py = y + Math.sin(a) * r, s = HG.tileToScreen(px, py, G.ground(px, py) + 0.04); if (i) ctx.lineTo(s.x, s.y); else ctx.moveTo(s.x, s.y); }
+}
+function drawSelect3d(g, now, G) {
+  const sel = HG.selected, F = HG.gl.world.terrU.uFocus.value; F.w = Math.max(0, F.w - 0.08);
+  if (!sel) return;
+  ctx.setLineDash([7, 5]); ctx.lineDashOffset = -now / 45; ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+  if (sel.kind === 'unit') {
+    const u = g.units[sel.id]; if (!u) { HG.selected = null; ctx.setLineDash([]); return; }
+    const p = HG.unitPos(sel.id, u);
+    groundRing(p.x, p.y, 0.85, G); ctx.stroke();
+    ctx.strokeStyle = 'rgba(120,220,255,0.35)'; ctx.lineWidth = 1.3; groundRing(p.x, p.y, HG.unitRange(u) + 0.5, G); ctx.stroke(); // 사거리
+    if (u.g) { ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 2; ctx.beginPath(); for (let i = 0; i <= 24; i++) { const x = p.x + (u.g[0] - p.x) * (i / 24), y = p.y + (u.g[1] - p.y) * (i / 24), s = HG.tileToScreen(x, y, G.ground(x, y) + 0.06); if (i) ctx.lineTo(s.x, s.y); else ctx.moveTo(s.x, s.y); } ctx.stroke(); groundRing(u.g[0], u.g[1], 0.3, G); ctx.stroke(); }
+  } else if (sel.kind === 'city') {
+    const c = g.cities.find((x) => x.id === sel.id); if (!c) { ctx.setLineDash([]); return; }
+    F.set(c.x, c.y, 7, Math.min(1, F.w + 0.16));
+    groundRing(c.x, c.y, 0.85 + c.size * 0.22, G); ctx.stroke(); ctx.setLineDash([]);
+    // 관할 구역 외곽
+    const pr = g.map.prov, w = g.map.w, h = g.map.h, ci = g.cities.indexOf(c);
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)'; ctx.lineWidth = 1.6; ctx.beginPath();
+    const seg = (ax, ay, bx, by) => { const a = HG.tileToScreen(ax, ay, G.ground(ax, ay) + 0.05), b = HG.tileToScreen(bx, by, G.ground(bx, by) + 0.05); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); };
+    for (let y = Math.max(0, c.y - 16); y <= Math.min(h - 1, c.y + 16); y++) for (let x = Math.max(0, c.x - 16); x <= Math.min(w - 1, c.x + 16); x++) {
+      if (pr[y * w + x] !== ci) continue;
+      if (x + 1 >= w || pr[y * w + x + 1] !== ci) seg(x + 0.5, y - 0.5, x + 0.5, y + 0.5);
+      if (x < 1 || pr[y * w + x - 1] !== ci) seg(x - 0.5, y - 0.5, x - 0.5, y + 0.5);
+      if (y + 1 >= h || pr[(y + 1) * w + x] !== ci) seg(x - 0.5, y + 0.5, x + 0.5, y + 0.5);
+      if (y < 1 || pr[(y - 1) * w + x] !== ci) seg(x - 0.5, y - 0.5, x + 0.5, y - 0.5);
+    }
+    ctx.stroke();
+  } else if (sel.kind === 'tile') { groundRing(sel.x, sel.y, 0.5, G); ctx.stroke(); }
+  ctx.setLineDash([]);
+}
+function drawCrisis3d(g, now, gt, G) {
+  const c = g.crisis; if (!c || c.k === 'typhoon') return;
+  const left = Math.max(0, Math.ceil(c.u - gt)), met = c.k === 'meteor', s = HG.tileToScreen(c.x, c.y, G.ground(c.x, c.y) + (met ? 0.1 : 1.1));
+  ctx.strokeStyle = met ? `rgba(255,90,60,${0.6 + 0.4 * Math.sin(now / 140)})` : 'rgba(255,215,110,0.9)'; ctx.lineWidth = 2.5; groundRing(c.x, c.y, met ? c.r : 1.2, G); ctx.stroke();
+  const txt = met ? `☄ 운석 낙하 ${left}초` : `🗿 고대 유적 ${left}초`;
+  ctx.font = `700 13px ${FONT()}`; const w = ctx.measureText(txt).width + 18;
+  ctx.fillStyle = met ? 'rgba(90,18,10,0.85)' : 'rgba(70,52,10,0.85)'; pill(s.x - w / 2, s.y - 34, w, 24, 12); ctx.fill(); ctx.fillStyle = '#fff'; ctx.fillText(txt, s.x, s.y - 17);
 }
 
 function drawGrid(g, x0, y0, x1, y1) {
@@ -707,6 +841,16 @@ function drawCities(g, now) {
 }
 
 // 교전 중 부대의 가장 가까운 적 (예광탄 방향용)
+// 실제로 싸우는 사이인가 (서버 game.engaged 와 같은 규칙)
+HG.engaged = (a, b) => {
+  if (a === b) return false;
+  if (a < 0 || b < 0) return true;
+  const g = HG.S.game, r = g.dip && g.dip.rel[a < b ? `${a}|${b}` : `${b}|${a}`];
+  if (r && r.s !== 'war') return false;
+  const tg = (n, i) => { const t = n.attackTarget; return t === 'any' || t === i || (Array.isArray(t) && t.includes(i)); };
+  return tg(g.nations[a], b) || tg(g.nations[b], a);
+};
+HG.unitRange = (u) => unitRangeOf(u, HG.nationByIdx(u.o));
 function nearestEnemy(g, id, u, range) {
   const p = HG.unitPos(id, u);
   let best = null, bd = Infinity;
@@ -720,13 +864,18 @@ function nearestEnemy(g, id, u, range) {
 }
 
 // 편대 배치 (부대 중심 기준, 타일 단위). 선두가 진행 방향 앞.
+const LONG = { arty: 1, navy: 1, missile: 1, sub: 1 }; // 멀리서 도시를 포격하는 병종
 const FORMATION = [[0.25, 0], [-0.1, 0.32], [-0.1, -0.32], [-0.45, 0.62], [-0.45, -0.62], [-0.5, 0]];
 const FORMATION_WIDE = [[0.3, 0], [0.05, 0.5], [0.05, -0.5], [-0.3, 0.95], [-0.3, -0.95], [-0.4, 0]];
 function unitRangeOf(u, n) {
-  const U = HG.C.UNITS;
-  return U[u.t].range + (u.t === 'arty' ? n.techs.filter((t) => t === 'rocket' || t === 'precision').length : u.t === 'navy' ? n.techs.filter((t) => t === 'missileship').length : 0);
+  const U = HG.C.UNITS[u.t], T = HG.C.TECHS, key = U.fam === 'arty' ? 'artyRange' : U.fam === 'navy' ? 'navyRange' : null;
+  let r = U.range;
+  if (key && n) {
+    for (const t of n.techs) { const m = T[t] && T[t].effects.mult; if (m && m[key]) r += m[key]; }
+    if (key === 'artyRange' && (n.cards || []).includes('rocketry')) r++;
+  }
+  return r;
 }
-// 교전 중인 부대의 사격 대상 (적 부대 → 없으면 사거리 안의 적 도시)
 function fireTarget(g, id, u, n) {
   const range = unitRangeOf(u, n);
   const e = nearestEnemy(g, id, u, range);
@@ -743,7 +892,7 @@ function fireTarget(g, id, u, n) {
 function drawShots(g, list, now) {
   const z = HG.camera.zoom;
   for (const [id, u] of list) {
-    if (!u.f && !(u.t === 'arty' || u.t === 'navy')) continue;
+    if (!u.f && !LONG[u.t]) continue;
     const n = HG.nationByIdx(u.o);
     const tgt = fireTarget(g, id, u, n);
     if (!tgt) continue;
@@ -751,7 +900,7 @@ function drawShots(g, list, now) {
     const s = HG.tileToScreen(p.x, p.y);
     const t = HG.tileToScreen(tgt.x, tgt.y);
     if (Math.max(s.x, t.x) < -60 || Math.max(s.y, t.y) < -60 || Math.min(s.x, t.x) > window.innerWidth + 60 || Math.min(s.y, t.y) > window.innerHeight + 60) continue;
-    const arc = u.t === 'arty' || u.t === 'navy';
+    const arc = !!LONG[u.t];
     const shots = arc ? 2 : 3;
     for (let i = 0; i < shots; i++) {
       const phase = ((now / (arc ? 900 : 260)) + hash(id.length + i, u.o, 3) * 10 + i / shots) % 1;
@@ -783,7 +932,7 @@ function drawUnits(g, now) {
   const z = HG.camera.zoom;
   const me = HG.myNation();
   const pulse = 0.5 + 0.5 * Math.sin(now / 120);
-  const list = Object.entries(g.units).sort((a, b) => (a[1].t === 'air') - (b[1].t === 'air') || a[1].y - b[1].y);
+  const list = Object.entries(g.units).sort((a, b) => (!!HG.C.UNITS[a[1].t].flying) - (!!HG.C.UNITS[b[1].t].flying) || a[1].y - b[1].y);
   const detail = z >= 13; // 확대 시 편대 미니 스프라이트, 축소 시 배지만
   drawShots(g, list, now);
   for (const [id, u] of list) {
@@ -795,10 +944,10 @@ function drawUnits(g, now) {
     const light = `rgb(${clamp(cr + 60)},${clamp(cg + 60)},${clamp(cb + 60)})`, dark = `rgb(${clamp(cr - 50)},${clamp(cg - 50)},${clamp(cb - 50)})`;
     const sel = HG.selected && HG.selected.kind === 'unit' && HG.selected.id === id;
     const n = HG.nationByIdx(u.o);
-    const air = u.t === 'air';
+    const air = !!HG.C.UNITS[u.t].flying;
     const d = unitDisp.get(id);
     const moving = !!(d && d.trail.length > 1 && now - d.trail[d.trail.length - 1].t < 700);
-    const tgt = (u.f || u.t === 'arty' || u.t === 'navy') ? fireTarget(g, id, u, n) : null;
+    const tgt = (u.f || LONG[u.t]) ? fireTarget(g, id, u, n) : null;
     const facing = tgt ? Math.atan2(tgt.y - p.y, tgt.x - p.x) : (d ? d.ang : 0);
     if (u.f) {
       const gg = ctx.createRadialGradient(s.x, s.y, z * 0.2, s.x, s.y, z * 1.1);
@@ -807,7 +956,7 @@ function drawUnits(g, now) {
     }
     // 바다를 건너는 지상군: 수송선 선체를 깔고 그 위에 부대를 그린다
     const tileAtU = g.map.tiles[Math.round(p.y) * g.map.w + Math.round(p.x)];
-    if (!air && u.t !== 'navy' && tileAtU === 'water') {
+    if (!air && !HG.C.UNITS[u.t].naval && tileAtU === 'water') {
       const L = z * (detail ? 1.7 : 1.2), Wd = z * (detail ? 0.42 : 0.3);
       ctx.save(); ctx.translate(s.x, s.y); ctx.rotate(facing);
       ctx.strokeStyle = 'rgba(230,245,255,0.45)'; ctx.lineWidth = 1.4;
@@ -895,7 +1044,7 @@ function drawUnits(g, now) {
     const sc = u.s > 60 ? ['#86efac', '#22c55e'] : u.s > 30 ? ['#fde68a', '#f59e0b'] : ['#fca5a5', '#ef4444'];
     sg.addColorStop(0, sc[0]); sg.addColorStop(1, sc[1]);
     ctx.fillStyle = sg; ctx.beginPath(); ctx.roundRect(s.x - w / 2, badgeY + h / 2 + 2, w * (u.s / 100), 3.2, 2); ctx.fill();
-    const tier = n && n.tier ? n.tier[u.t] : 1;
+    const tier = n && n.tier ? n.tier[HG.C.UNITS[u.t].fam] : 1;
     if (tier > 1 && z > 12) {
       ctx.fillStyle = '#ffd166';
       for (let i = 0; i < tier - 1; i++) { ctx.beginPath(); ctx.moveTo(s.x - 5 + i * 5, badgeY - h / 2 - 2); ctx.lineTo(s.x - 2 + i * 5, badgeY - h / 2 - 6); ctx.lineTo(s.x + 1 + i * 5, badgeY - h / 2 - 2); ctx.fill(); }
@@ -983,7 +1132,10 @@ function drawMinimap(g) {
   }
   const tl = HG.screenToTile(0, 0), br = HG.screenToTile(window.innerWidth, window.innerHeight);
   mctx.strokeStyle = 'rgba(255,255,255,0.85)'; mctx.lineWidth = 1;
-  mctx.strokeRect(tl.x * sx, tl.y * sy, (br.x - tl.x) * sx, (br.y - tl.y) * sy);
+  if (is3d()) {
+    const W = window.innerWidth, H = window.innerHeight, P = [[0, 0], [W, 0], [W, H], [0, H]].map(([x, y]) => HG.screenToTile(x, y, true));
+    mctx.beginPath(); P.forEach((p, i) => (i ? mctx.lineTo(p.x * sx, p.y * sy) : mctx.moveTo(p.x * sx, p.y * sy))); mctx.closePath(); mctx.stroke();
+  } else mctx.strokeRect(tl.x * sx, tl.y * sy, (br.x - tl.x) * sx, (br.y - tl.y) * sy);
 }
 
 requestAnimationFrame(frame);

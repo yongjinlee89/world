@@ -33,7 +33,13 @@ function install(game) {
 }
 
 function relOf(game, a, b) {
-  return game.rel[key(a, b)] || null;
+  // 매 틱 수만 번 불리므로 문자열 키 대신 숫자 칸으로 찾는다 (같은 객체를 가리킨다)
+  const N = game.nations.length;
+  const A = game._relArr || (game._relArr = new Array(N * N));
+  const i = a < b ? a * N + b : b * N + a;
+  let r = A[i];
+  if (r === undefined) r = A[i] = game.rel[key(a, b)] || null;
+  return r;
 }
 function stateOf(game, a, b) {
   if (a === b) return 'self';

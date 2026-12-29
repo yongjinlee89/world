@@ -29,7 +29,9 @@
         <li><b>산업부</b>는 도시 부지에 광산·시추소·농장·공장·연구소·병영·벙커·방공포대를 짓습니다. 공장은 철강·원유를 먹고 공산품을 만들어 시장에 팝니다.</li>
         <li><b>과학부</b>는 기술 트리를 연구합니다. 기계화→기갑, 항공공학→항공전대, 해군 공학→항구·구축함대처럼 병종이 해금되고 티어가 오릅니다. 목표 기술을 찍으면 경로를 따라갑니다.</li>
         <li><b>해군</b>은 항구가 있는 해안 도시에서 편성되어 바다로만 다니며, 사거리 3 함포로 해안 도시와 지상군을 포격합니다. 보병·기갑은 함대를 못 때리고 포병·항공만 상대할 수 있습니다. 항공전대는 지형을 무시하고 지상군의 6배 속도로 날아갑니다.</li>
-        <li><b>국방부</b>는 적 구성에 맞춰 부대를 편성하고, 교리 비율(수비/확장/공격)에 따라 임무를 줍니다. 부대는 유지비가 들고(대군일수록 부대당 유지비 증가) 지나간 땅을 칠합니다. 공격 부대는 3기 이상 모여야 진격하며, 도시는 민병대·벙커로 버티다가 체력 0 + 지상군 9초 점거면 넘어갑니다.</li>
+        <li><b>국방부</b>는 적 구성에 맞춰 부대를 편성하고, 교리 비율(수비/확장/공격)에 따라 임무를 줍니다. 공격 대상은 직접 고른 나라뿐이고, 부대는 공장 규모만큼씩 만들어집니다. 도시는 체력 0 + 지상군 점거면 그 관할 구역째 넘어갑니다.</li>
+        <li><b>신병종</b>: 로켓공학→미사일여단, 드론→드론편대, 스텔스→폭격대, 인공지능→전투로봇, 나노 제조→타이탄. 정밀유도 기술이 있으면 순항미사일도 쏩니다.</li>
+        <li><b>국책·과제·사건</b>: 기술을 익히면 3장 중 1장을 골라 나라를 특화하고, 국정 과제로 보상을 받고, 태풍·운석·고대 유적에 대응합니다.</li>
         <li><b>외교</b>: 모든 국가는 기본 적대입니다. 불가침(4분, 만료 시 적대 복귀)·동맹(무기한, 서로의 도시를 함께 수비)을 제안하고, 조공으로 신뢰를 올립니다. 조약을 깨면 신뢰가 크게 떨어지고 제3국도 당신을 덜 믿게 됩니다. 적대국이 아니면 공격 대상으로 지정할 수 없습니다.</li>
         <li><b>재무부</b>는 5개 글로벌 종목에 포트폴리오 비중대로 투자합니다. 방산은 전쟁이 격렬할수록, 에너지는 원유값이 오를수록 오릅니다.</li>
         <li><b>전쟁은 비쌉니다</b>: 부대를 잃거나 격멸할수록 <b>전쟁 피로도</b>가 쌓여 세수가 최대 절반으로 줄고 인구가 멈춥니다. 점령한 도시는 150초 동안 저항(수입 0)하고, 정복할 때마다 모든 국가의 신뢰가 떨어집니다. 반대로 불가침·동맹국 하나당 세수 +4~8% <b>교역 보너스</b>가 붙습니다. 처음 4분은 보호 기간(점령 불가).</li>
@@ -66,6 +68,7 @@
 
 <!-- ============================================== 게임 -->
 <section id="screen-game" class="screen hidden">
+  <canvas id="gl"></canvas>
   <canvas id="map"></canvas>
 
   <header id="topbar">
@@ -124,9 +127,40 @@
   <div id="alert" class="hidden"></div>
   <div id="decision" class="hidden"></div>
   <div id="spectate" class="hidden">👁 관전 중 — 국가가 멸망했습니다. 지도와 순위는 계속 볼 수 있습니다.</div>
+  <div id="quest" class="hidden"></div>
+  <div id="banner" class="banner hidden"></div>
+  <button id="card-btn" class="hidden">📜 국책을 고르세요</button>
   <canvas id="minimap"></canvas>
+  <div id="tools">
+    <button id="tl-battle" title="전투 보기 (B)">⚔</button>
+    <button id="tl-home" title="수도로 (H)">🏛</button>
+    <button id="tl-mute" title="소리 켜기/끄기">🔊</button>
+    <button id="tl-set" title="화면·소리 설정">⚙</button>
+  </div>
   <div id="hint" class="hint-bar">도시·부대 클릭으로 정보 보기 · 드래그로 이동 · 휠/핀치로 확대 · 내 부대 선택 후 우클릭(길게 누르기)으로 직접 명령</div>
   <div id="toast" class="hidden"></div>
+
+  <div id="card-modal" class="overlay hidden">
+    <div class="cards">
+      <h2>국책을 하나 고르세요</h2>
+      <p>고른 효과는 이번 판 내내 이어집니다. 기술을 익히면 다시 고를 수 있습니다.</p>
+      <div id="card-list"></div>
+      <button id="card-later">나중에 고르기</button>
+    </div>
+  </div>
+
+  <div id="set-modal" class="overlay hidden">
+    <div class="card modal-card">
+      <h2>화면·소리</h2>
+      <h4>그래픽</h4>
+      <div id="set-gfx" class="chips"></div>
+      <p id="set-now" class="hint"></p>
+      <h4>소리</h4>
+      <label>효과음<input id="set-sfx" type="range" min="0" max="100" /></label>
+      <label>배경음악<input id="set-music" type="range" min="0" max="100" /></label>
+      <div class="lobby-actions"><button id="set-close">닫기</button></div>
+    </div>
+  </div>
 
   <div id="voice-modal" class="overlay hidden">
     <div class="card modal-card">
@@ -154,9 +188,16 @@
 <script src="/socket.io/socket.io.js"></script>
 <script src="js/client.js?v=1"></script>
 <script src="js/icons.js?v=1"></script>
+<script src="js/sound.js?v=1"></script>
+<script src="js/vendor/three.bundle.js?v=1"></script>
+<script src="js/gl-world.js?v=1"></script>
+<script src="js/gl-units.js?v=1"></script>
+<script src="js/gl-fx.js?v=1"></script>
+<script src="js/gl.js?v=1"></script>
 <script src="js/renderer.js?v=1"></script>
 <script src="js/input.js?v=1"></script>
 <script src="js/voice.js?v=1"></script>
+<script src="js/hud.js?v=1"></script>
 <script src="js/ui.js?v=1"></script>
 </body>
 </html>

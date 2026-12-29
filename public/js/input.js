@@ -11,21 +11,26 @@ const minimap = document.getElementById('minimap');
 let dragging = false, dragStart = null, dragMoved = false;
 let longPressTimer = null;
 
-const ZMIN = 7, ZMAX = 64;
+const ZMIN = 7, ZMAX = 120;
 
+// 끌기: 처음 잡은 땅이 계속 포인터 밑에 있도록 카메라를 옮긴다 (3D 원근에서도 정확하다)
+function grab(x, y) { return { x, y, at: HG.screenToTile(x, y, true) }; }
+function dragTo(x, y) {
+  const p = HG.screenToTile(x, y, true);
+  HG.camera.x += dragStart.at.x - p.x; HG.camera.y += dragStart.at.y - p.y;
+}
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('mousedown', (e) => {
   if (e.button === 2) { handleOrder(e.clientX, e.clientY); return; }
   dragging = true; dragMoved = false;
-  dragStart = { x: e.clientX, y: e.clientY, camX: HG.camera.x, camY: HG.camera.y };
+  dragStart = grab(e.clientX, e.clientY);
   canvas.classList.add('dragging');
 });
 window.addEventListener('mousemove', (e) => {
   if (!dragging) return;
   const dx = e.clientX - dragStart.x, dy = e.clientY - dragStart.y;
   if (Math.abs(dx) + Math.abs(dy) > 4) dragMoved = true;
-  HG.camera.x = dragStart.camX - dx / HG.camera.zoom;
-  HG.camera.y = dragStart.camY - dy / HG.camera.zoom;
+  if (dragMoved) dragTo(e.clientX, e.clientY);
 });
 window.addEventListener('mouseup', (e) => {
   if (!dragging) return;
@@ -39,9 +44,9 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 function zoomAt(sx, sy, factor) {
-  const before = HG.screenToTile(sx, sy);
+  const before = HG.screenToTile(sx, sy, true);
   HG.camera.zoom = Math.max(ZMIN, Math.min(ZMAX, HG.camera.zoom * factor));
-  const after = HG.screenToTile(sx, sy);
+  const after = HG.screenToTile(sx, sy, true);
   HG.camera.x += before.x - after.x;
   HG.camera.y += before.y - after.y;
 }
@@ -60,7 +65,7 @@ canvas.addEventListener('touchstart', (e) => {
   } else if (touches.size === 1) {
     const t = e.changedTouches[0];
     dragMoved = false;
-    dragStart = { x: t.clientX, y: t.clientY, camX: HG.camera.x, camY: HG.camera.y };
+    dragStart = grab(t.clientX, t.clientY);
     dragMoved = false;
     clearTimeout(longPressTimer);
     longPressTimer = setTimeout(() => { if (!dragMoved) { handleOrder(t.clientX, t.clientY); dragMoved = true; } }, 550);
@@ -73,16 +78,15 @@ canvas.addEventListener('touchmove', (e) => {
     const a = [...touches.values()];
     const dist = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y);
     const cx = (a[0].x + a[1].x) / 2, cy = (a[0].y + a[1].y) / 2;
-    const before = HG.screenToTile(cx, cy);
+    const before = HG.screenToTile(cx, cy, true);
     HG.camera.zoom = Math.max(ZMIN, Math.min(ZMAX, pinchZoom * (dist / pinchStart)));
-    const after = HG.screenToTile(cx, cy);
+    const after = HG.screenToTile(cx, cy, true);
     HG.camera.x += before.x - after.x; HG.camera.y += before.y - after.y;
   } else if (touches.size === 1 && dragStart) {
     const t = [...touches.values()][0];
     const dx = t.x - dragStart.x, dy = t.y - dragStart.y;
     if (Math.abs(dx) + Math.abs(dy) > 6) { dragMoved = true; clearTimeout(longPressTimer); }
-    HG.camera.x = dragStart.camX - dx / HG.camera.zoom;
-    HG.camera.y = dragStart.camY - dy / HG.camera.zoom;
+    if (dragMoved) dragTo(t.x, t.y);
   }
 }, { passive: false });
 canvas.addEventListener('touchend', (e) => {
@@ -94,7 +98,7 @@ canvas.addEventListener('touchend', (e) => {
   }
   if (touches.size === 1 && pinchStart > 0) {
     const rest = [...touches.values()][0];
-    dragStart = { x: rest.x, y: rest.y, camX: HG.camera.x, camY: HG.camera.y };
+    dragStart = grab(rest.x, rest.y);
     dragMoved = true; // 핀치 뒤 손가락을 떼는 건 클릭이 아니다
   }
   if (touches.size < 2) pinchStart = 0;

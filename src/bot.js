@@ -131,7 +131,7 @@ function think(game, nationId, opts = {}) {
   if (!n.researchTarget || game.hasTech(n, n.researchTarget)) {
     const coastal = game.cities.some((c) => c.owner === n.idx && game.isCoastal(c));
     const wishlist = P.name === '군국형'
-      ? ['mech', 'artillery', 'naval', 'composite', 'aviation', 'rocket', 'logistics', 'jet', 'missileship', 'atgm', 'amphib', 'mlrs', 'mbt3', 'stealth', 'carrier', 'railgun', 'sixthgen', 'hypersonic', 'arsenal']
+      ? ['mech', 'artillery', 'naval', 'composite', 'aviation', 'rocket', 'logistics', 'jet', 'missileship', 'atgm', 'amphib', 'mlrs', 'mbt3', 'precision', 'stealth', 'ai', 'carrier', 'railgun', 'nanofab', 'sixthgen', 'hypersonic', 'arsenal']
       : P.name === '기술형'
         ? ['radio', 'electronics', 'computers', 'mech', 'automation', 'ai', 'aviation', 'radar', 'naval', 'drones', 'robotics', 'banking', 'quantum', 'missileship', 'space', 'orbital']
         : P.name === '금융형'

@@ -22,6 +22,10 @@ const Dip = require('./diplomacy');
 const Decisions = require('./decisions');
 const Council = require('./council');
 const Ach = require('./achievements');
+const Cards = require('./cards');
+const Quests = require('./quests');
+const Crisis = require('./crisis');
+const Strikes = require('./strikes');
 const { PROJECTS, PROJECT_ORDER, SPY_OPS } = D;
 
 const { TERRAIN, UNITS, UNIT_ORDER, COUNTER, BUILDINGS, BUILDING_ORDER, MAX_BUILDING_LEVEL, MATERIALS, STOCKS, STOCK_ORDER, TECHS, RULES } = D;
@@ -48,6 +52,9 @@ function normalizePct(obj, keys, fallback) {
   for (const k of keys) out[k] = Math.round((out[k] / sum) * 1000) / 10;
   return out;
 }
+
+// 병종별 0 으로 채운 집계표
+function zeroUnits() { return Object.fromEntries(UNIT_ORDER.map((t) => [t, 0])); }
 
 class Game {
   constructor(playerInfos, settings = {}) {
@@ -114,6 +121,9 @@ class Game {
       projectTarget: null,    // 산업 금고로 추진할 국가 프로젝트
       spyReady: 0,            // 다음 첩보 작전 가능 시각
       future: 0,              // 미래 기술 단계 (무한 반복 연구)
+      cards: [], cardOffer: null, // 채택한 국책 / 고를 국책 3장
+      quest: null, questStreak: 0, questDone: null, // 국정 과제 (사람만)
+      strikeReady: 0, autoStrike: true, // 순항미사일 재장전 시각 / 국방부 위임
       queue: [],              // 병력 생산 대기열 [{type, city, mission, count, need, done, cost}]
       prodRate: 0,            // 초당 생산력 (공장·병영 규모)
       capitalId: null,
@@ -167,6 +177,8 @@ class Game {
     this.projects = Object.fromEntries(PROJECT_ORDER.map((id) => [id, { id, owner: -1, done: false, city: null, prog: {} }]));
     this.news = null; // 마지막 세계 뉴스 { t, text, c }
     Council.install(this);
+    Crisis.install(this);
+    this.strikes = []; // 날아가는 미사일 [{kind, by, city, at}]
     this.recomputeTerritory();
 
     // 시작 부대: 보병 2
@@ -192,8 +204,16 @@ class Game {
     return x >= 0 && y >= 0 && x < this.W && y < this.H;
   }
   cityAt(x, y) {
-    for (const c of this.cities) if (c.x === x && c.y === y) return c;
-    return null;
+    if (!this._cityTile) this._cityTile = new Map(this.cities.map((c) => [c.y * this.W + c.x, c]));
+    return this._cityTile.get(y * this.W + x) || null;
+  }
+  // 우리 부대가 이 도시로 몇 기나 향하고 있는가 (틱마다 한 번만 센다)
+  headingTo(owner, cityId) {
+    if (this._headT !== this.time) {
+      this._headT = this.time; this._head = new Map();
+      for (const v of this.units.values()) if (v.targetCity) { const k = v.owner + v.targetCity; this._head.set(k, (this._head.get(k) || 0) + 1); }
+    }
+    return this._head.get(owner + cityId) || 0;
   }
   // 도시 관할 구역 안의 자원 칸 수
   countResourceTiles(c) {
@@ -234,6 +254,7 @@ class Game {
   projectBonus(n, k) {
     let s = 0;
     for (const p of Object.values(this.projects)) if (p.done && p.owner === n.idx && PROJECTS[p.id].effects[k]) s += PROJECTS[p.id].effects[k];
+    for (const id of n.cards) { const b = Cards.BY_ID[id].bonus; if (b && b[k]) s += b[k]; } // 국책 카드
     return s;
   }
   truce() {
@@ -261,6 +282,8 @@ class Game {
       if (!p.done || p.owner !== n.idx || !PROJECTS[p.id].effects.mult) continue;
       for (const [k, v] of Object.entries(PROJECTS[p.id].effects.mult)) m[k] += v;
     }
+    for (const id of n.cards || []) for (const [k, v] of Object.entries(Cards.BY_ID[id].mult || {})) m[k] += v; // 국책 카드
+    m.upkeep = Math.max(0.25, m.upkeep);
     n.mult = m;
     n.tier = tier;
     n.flags = flags;
@@ -276,13 +299,18 @@ class Game {
   counterMult(att, def) {
     let m = COUNTER[att.type][def.type];
     const an = this.nations[att.owner];
-    if (att.type === 'inf' && def.type === 'armor' && an.flags.atgm) m = 1.0;
-    if (att.type === 'inf' && def.type === 'air' && an.flags.manpads) m = 0.9;
+    if (att.type === 'inf' && an.flags.atgm) m = { armor: 1.0, robot: 0.7, titan: 0.5 }[def.type] || m;
+    if (att.type === 'inf' && an.flags.manpads) m = { air: 0.9, drone: 1.2, bomber: 0.6 }[def.type] || m;
     return m;
   }
   unitRange(u) {
     const n = this.nations[u.owner];
-    return UNITS[u.type].range + (u.type === 'arty' ? n.mult.artyRange : u.type === 'navy' ? n.mult.navyRange : 0);
+    const U = UNITS[u.type];
+    return U.range + (U.fam === 'arty' ? n.mult.artyRange : U.fam === 'navy' ? n.mult.navyRange : 0);
+  }
+  // 병종의 티어 (계열 기술을 따른다)
+  tierOf(n, type) {
+    return n.tier[UNITS[type].fam];
   }
   // 도시에서 가장 가까운 바다 타일 (반경 3 안) — 없으면 내륙 도시
   shoreTile(c) {
@@ -392,22 +420,26 @@ class Game {
     if (!this.hostile(n.idx, c.owner)) return { ok: false, error: '적대 관계가 아닙니다.' };
     n.cash -= RULES.nukeCost;
     n.nukeReady = this.time + RULES.nukeCooldown;
-    c.hp = 0; c.pop = Math.round(c.pop * 0.5);
-    for (const k of BUILDING_ORDER) c.b[k] = Math.floor(c.b[k] / 2);
-    c.maxHp = this.cityMaxHp(c);
-    c.unrest = Math.max(c.unrest, RULES.nukeFallout);
-    for (const [id, u] of this.units) {
-      if (u.owner === n.idx || !u.ground && !u.naval) continue;
-      if (cheb(u.tx, u.ty, c.x, c.y) <= 2) { this.units.delete(id); this.nations[u.owner].stats.losses++; }
-    }
-    this.fx('nuke', c.x, c.y, { c: n.idx });
+    Strikes.fly(this, n, c, 'nuke'); // 수도에서 날아가 도착한 뒤에 폭발한다 (strikes.js)
     for (const o of this.nations) if (o.idx !== n.idx) Dip.bump(this, n.idx, o.idx, -30);
     n.weariness = Math.min(100, n.weariness + 12);
-    const v = this.nations[c.owner];
-    v.weariness = Math.min(100, v.weariness + 30);
-    this.pushLog(`☢ ${n.title}이(가) ${v.title}의 ${c.name}에 핵 타격을 가했습니다! 세계가 경악합니다.`, n.idx);
+    this.pushLog(`☢ ${n.title}이(가) ${c.name}(으)로 전략 핵을 발사했습니다!`, n.idx);
+    this.pushNews(`☢ ${n.title}, ${c.name}(으)로 핵미사일 발사`, n.idx);
     return { ok: true };
   }
+  // 순항미사일: 지도자가 직접 쏘거나(비축), 국방부에 맡긴다(국방 금고)
+  strike(pid, cityId) {
+    const n = this.nation(pid);
+    if (!n || !n.alive) return { ok: false, error: '국가가 없습니다.' };
+    return Strikes.launch(this, n, cityId, false);
+  }
+  setAutoStrike(pid, on) {
+    const n = this.nation(pid);
+    if (!n || !n.alive) return { ok: false, error: '국가가 없습니다.' };
+    n.autoStrike = !!on;
+    return { ok: true };
+  }
+  pickCard(pid, id) { return Cards.pick(this, pid, id); }
   setLiquidate(pid, on) {
     const n = this.nation(pid);
     if (!n || !n.alive) return { ok: false, error: '국가가 없습니다.' };
@@ -467,7 +499,9 @@ class Game {
   // (부대가 지나간 길이 영토가 되지 않는다 — 땅은 도시를 점령해야 얻는다)
   recomputeTerritory() {
     const prov = this.map.prov;
-    for (let i = 0; i < prov.length; i++) this.territory[i] = prov[i] >= 0 ? this.cities[prov[i]].owner : -1;
+    const cnt = new Array(this.nations.length).fill(0);
+    for (let i = 0; i < prov.length; i++) { const o = prov[i] >= 0 ? this.cities[prov[i]].owner : -1; this.territory[i] = o; if (o >= 0) cnt[o]++; }
+    this._tileCount = cnt;
   }
 
   /* ================================================================ 부대 */
@@ -552,16 +586,16 @@ class Game {
   }
   // 도시 주변(10칸) 적 위협을 병종별로 나눠 센다 — 무엇이 오는지 알아야 맞는 병종을 보낼 수 있다
   threatDetail(city, ownerIdx) {
-    const by = { inf: 0, armor: 0, arty: 0, air: 0, navy: 0 };
+    const by = zeroUnits();
     let total = 0;
     for (const u of this.units.values()) {
       if (u.owner === ownerIdx) continue;
-      if (!this.nations[u.owner].alive) continue;
-      if (!this.hostile(u.owner, ownerIdx)) continue;
+      const dx = u.x - city.x, dy = u.y - city.y;
+      if (dx >= 10 || dx <= -10 || dy >= 10 || dy <= -10) continue; // 먼 부대는 거리만 보고 거른다
+      const d = Math.hypot(dx, dy);
+      if (d >= 10 || !this.nations[u.owner].alive) continue;
       // 지나가는 부대는 위협이 아니다: 나와 싸우는 사이인 나라의 부대만 센다
-      if (ownerIdx >= 0 && !this.engaged(u.owner, ownerIdx)) continue;
-      const d = Math.hypot(u.x - city.x, u.y - city.y);
-      if (d >= 10) continue;
+      if (ownerIdx >= 0 ? !this.engaged(u.owner, ownerIdx) : !this.hostile(u.owner, ownerIdx)) continue;
       const w = (u.strength / 100) * (UNITS[u.type].cost / 150) / (1 + d * 0.5);
       by[u.type] += w;
       total += w;
@@ -578,7 +612,7 @@ class Game {
   }
   // 국가 전체 위협 구성 (내각이 병종·방공 우선순위를 정할 때 쓴다)
   nationThreat(n) {
-    const by = { inf: 0, armor: 0, arty: 0, air: 0, navy: 0 };
+    const by = zeroUnits();
     let total = 0;
     for (const c of this.cities) {
       if (c.owner !== n.idx) continue;
@@ -649,6 +683,7 @@ class Game {
   }
 
   thinkUnit(u, n) {
+    if (Crisis.isExpedition(this, u) && !u.fight) { this.setGoal(u, this.crisis.x, this.crisis.y); return; } // 유적 탐사대
     const lost = (u.lastStr === undefined ? 0 : u.lastStr - u.strength);
     u.lastStr = u.strength;
     if (u.mission === 'manual') {
@@ -660,7 +695,7 @@ class Game {
     }
     // 반격할 수 없는 적(예: 기갑을 때리는 항공기)에게 맞고만 있으면 방공망이 있는 아군 도시로 물러난다
     if (lost > 2.5 && !u.fight && u.ground) {
-      const near = { inf: 0, armor: 0, arty: 0, air: 0, navy: 0 };
+      const near = zeroUnits();
       for (const v of this.units.values()) {
         if (v.owner === u.owner || !this.hostile(u.owner, v.owner)) continue;
         if (cheb(v.tx, v.ty, u.tx, u.ty) <= 4) near[v.type] += v.strength;
@@ -685,8 +720,7 @@ class Game {
       for (const c of this.cities) {
         if (c.owner !== -1) continue;
         if (!this.canReach(u, n, c)) continue;
-        let heading = 0;
-        for (const v of this.units.values()) if (v.owner === n.idx && v.targetCity === c.id && v.id !== u.id) heading++;
+        const heading = this.headingTo(n.idx, c.id) - (u.targetCity === c.id ? 1 : 0);
         const d = Math.hypot(u.x - c.x, u.y - c.y) + heading * 6 + this.seaPenalty(u, c);
         if (d < bestD) { bestD = d; best = c; }
       }
@@ -720,8 +754,7 @@ class Game {
         const th = td.total;
         if (allied && th < 0.5) continue; // 동맹 도시는 실제로 위협받을 때만 구원한다
         if (!this.canReach(u, n, c)) continue;
-        let defenders = 0;
-        for (const v of this.units.values()) if (v.owner === n.idx && v.targetCity === c.id && v.id !== u.id) defenders++;
+        const defenders = this.headingTo(n.idx, c.id) - (u.targetCity === c.id ? 1 : 0);
         const d = Math.hypot(u.x - c.x, u.y - c.y);
         // 위협 구성에 내가 통하는 만큼만 위협을 "내 일" 로 친다. 항공만 오는 도시에 기갑은 가지 않는다 (방공포대 몫).
         const eff = th > 0.3 ? this.effectiveness(u, td.by) : 1;
@@ -804,14 +837,15 @@ class Game {
 
   moveUnit(u, n, dt) {
     if (!u.path || u.path.length === 0) { u.path = null; u.goal = null; return; }
-    if (u.fight && u.mission !== 'manual') return; // 교전 중에는 전진하지 않는다
+    // 교전 중에는 전진하지 않는다 — 단, 무너진 도시(체력 0) 코앞이면 싸우면서 밀고 들어간다
+    if (u.fight && u.mission !== 'manual' && !this.storming(u)) return;
     const next = u.path[0];
     const dx = next.x - u.x, dy = next.y - u.y;
     const dist = Math.hypot(dx, dy);
     let terr = u.flying || u.naval ? 1 : this.terrain(next.x, next.y).moveCost;
     if (!isFinite(terr) && u.ground && this.isWater(next.x, next.y) && this.amphibious(n)) terr = AMPHIBIOUS_COST; // 수송선
     if (!isFinite(terr)) { u.path = null; u.goal = null; return; }
-    const speed = (UNITS[u.type].speed * n.mult.speed) / terr * (u.strength < 30 ? 0.8 : 1);
+    const speed = (UNITS[u.type].speed * n.mult.speed) / terr * (u.strength < 30 ? 0.8 : 1) * Crisis.speedMul(this, u);
     const step = speed * dt;
     if (step >= dist) {
       u.x = next.x; u.y = next.y;
@@ -825,6 +859,13 @@ class Game {
     if (tx !== u.tx || ty !== u.ty) {
       u.tx = tx; u.ty = ty;
     }
+  }
+
+  // 공격 임무 지상군이 체력 0 인 목표 도시 3칸 안에 있으면 돌격 상태
+  storming(u) {
+    if (!u.ground || u.mission !== 'attack' || !u.targetCity) return false;
+    const c = this.cityById.get(u.targetCity);
+    return !!c && c.hp <= 0 && c.owner !== u.owner && cheb(c.x, c.y, u.tx, u.ty) <= 3;
   }
 
   buildUnitGrid() {
@@ -861,7 +902,7 @@ class Game {
       // 포병은 근접하면 불리하므로 사거리 안 적 중 가장 먼 적을 친다. 나머지는 가장 약한 적.
       let target = null, bestS = -Infinity;
       for (const e of enemies) {
-        if (u.type === 'arty' && e.flying) continue; // 포병은 항공기를 못 친다
+        if (UNITS[u.type].noAir && e.flying) continue; // 포병·미사일·잠수함은 항공기를 못 친다
         const cm = this.counterMult(u, e);
         if (cm <= 0) continue;
         const s = cm * 2 - e.strength / 100;
@@ -871,8 +912,8 @@ class Game {
       if (!target) continue;
       const an = this.nations[u.owner], dn = this.nations[target.owner];
       an._fightAt = this.time; dn._fightAt = this.time; // 평화 기념관 등 "교전 중이 아닐 때" 판정용
-      const atk = UNITS[u.type].atk * (1 + 0.25 * (an.tier[u.type] - 1)) * (an.mult.atk + this.buff(an, 'atk')) * this.counterMult(u, target);
-      let def = UNITS[target.type].def * (1 + 0.25 * (dn.tier[target.type] - 1)) * (dn.mult.def + this.buff(dn, 'def'));
+      const atk = UNITS[u.type].atk * (1 + 0.25 * (this.tierOf(an, u.type) - 1)) * (an.mult.atk + this.buff(an, 'atk')) * this.counterMult(u, target);
+      let def = UNITS[target.type].def * (1 + 0.25 * (this.tierOf(dn, target.type) - 1)) * (dn.mult.def + this.buff(dn, 'def'));
       if (target.ground && this.isWater(target.tx, target.ty)) def *= dn.flags.amphib ? 0.8 : 0.5; // 수송선 위에서는 취약하다 (상륙작전 기술이면 덜)
       const atkW = u.ground && this.isWater(u.tx, u.ty) ? (an.flags.amphib ? 0.8 : 0.5) : 1;   // 수송선 위에서는 제대로 싸우지 못한다
       if (!target.flying) def *= this.terrain(target.tx, target.ty).def;
@@ -912,41 +953,48 @@ class Game {
 
   /* ================================================================ 도시 */
 
-  tickCities(dt, grid) {
-    for (const c of this.cities) {
-      const own = c.owner >= 0 ? this.nations[c.owner] : null;
-      // 사거리 안의 적 (보병·기갑은 인접, 포병·함대는 3~4칸 밖에서도 포격). 수비대·민병대는 인접 1칸 기준.
-      const attackers = [];
-      const adjacent = [];
-      let defenders = 0;
-      let onTile = null;
-      for (let oy = -4; oy <= 4; oy++) {
-        for (let ox = -4; ox <= 4; ox++) {
-          const arr = grid.get((c.y + oy) * this.W + (c.x + ox));
-          if (!arr) continue;
-          const adj = Math.abs(ox) <= 1 && Math.abs(oy) <= 1;
-          for (const u of arr) {
-            if (u.owner === c.owner || (c.owner >= 0 && Dip.isAllied(this, u.owner, c.owner))) { if (u.ground && adj) defenders++; continue; }
-            if (!this.nations[u.owner].alive) continue;
-            if (!this.hostile(u.owner, c.owner)) continue;
-            // 그 도시 주인과 싸우는 사이인 부대만 포격한다 (지나가는 부대, 중립 도시를 노리다 주인이 바뀐 부대는 아님)
-            if (c.owner >= 0 && !this.engaged(u.owner, c.owner)) continue;
-            if (Math.max(Math.abs(ox), Math.abs(oy)) > this.unitRange(u)) continue;
-            attackers.push(u);
-            if (adj) adjacent.push(u);
-            if (!ox && !oy && u.ground && (!onTile || u.strength > onTile.strength)) onTile = u;
-          }
-        }
+  tickCities(dt) {
+    // 도시마다 사거리 안의 부대를 모은다 (부대 → 도시 순회: 사거리가 8칸까지 늘어도 빠르다)
+    const near = this.cities.map(() => null);
+    for (const u of this.units.values()) {
+      if (!this.nations[u.owner].alive) continue;
+      const R = this.unitRange(u);
+      for (let i = 0; i < this.cities.length; i++) {
+        const c = this.cities[i];
+        const d = cheb(c.x, c.y, u.tx, u.ty);
+        if (d > R && d > 1) continue;
+        (near[i] || (near[i] = [])).push(u, d);
       }
+    }
+    for (let ci = 0; ci < this.cities.length; ci++) {
+      const c = this.cities[ci], list = near[ci] || [];
+      const own = c.owner >= 0 ? this.nations[c.owner] : null;
+      const attackers = [], adjacent = [], allies = [];
+      let onTile = null, defenders = 0, defPower = 0;
+      const power = (u) => (u.strength / 100) * UNITS[u.type].def * (1 + 0.25 * (this.tierOf(this.nations[u.owner], u.type) - 1));
+      for (let k = 0; k < list.length; k += 2) {
+        const u = list[k], d = list[k + 1];
+        if (u.owner === c.owner) { if (u.ground && d <= 1) { defenders++; defPower += power(u); } continue; }
+        if (c.owner >= 0 && Dip.isAllied(this, u.owner, c.owner)) { if (u.ground && d <= 1) allies.push(u); continue; }
+        if (!this.hostile(u.owner, c.owner)) continue;
+        // 그 도시 주인과 싸우는 사이인 부대만 포격한다 (지나가는 부대, 중립 도시를 노리다 주인이 바뀐 부대는 아님)
+        if (c.owner >= 0 && !this.engaged(u.owner, c.owner)) continue;
+        if (d > this.unitRange(u)) continue;
+        attackers.push(u);
+        if (d <= 1) adjacent.push(u);
+        if (d === 0 && u.ground && (!onTile || u.strength > onTile.strength)) onTile = u;
+      }
+      // 동맹군은 공격측과 실제로 싸울 수 있을 때만 수비대로 센다 — 쏠 수도 없는 부대가 옆에 서서 점령을 막지 않게
+      for (const u of allies) if (attackers.some((a) => this.engaged(a.owner, u.owner))) { defenders++; defPower += power(u); }
       // 방공포대
       if (c.b.aa > 0 && own) {
         for (const u of attackers) {
           if (!u.flying) continue;
-          u.strength -= BUILDINGS.aa.aaDmg * c.b.aa * own.mult.airDef * dt;
-          if (u.strength <= 0) {
+          u.strength -= BUILDINGS.aa.aaDmg * c.b.aa * own.mult.airDef * (UNITS[u.type].aaMul || 1) * dt;
+          if (u.strength <= 0 && this.units.has(u.id)) {
             this.units.delete(u.id);
             this.fx('boom', u.x, u.y, { c: u.owner });
-            this.pushLog(`${this.nations[u.owner].title}의 항공전대가 ${c.name} 방공망에 격추되었습니다.`, u.owner);
+            this.pushLog(`${this.nations[u.owner].title}의 ${UNITS[u.type].name}이(가) ${c.name} 방공망에 격추되었습니다.`, u.owner);
           }
         }
       }
@@ -959,27 +1007,30 @@ class Game {
       // 도시 민병대: 인접 적 지상군에 피해 (체력이 깎일수록 약해진다, 중립은 60%)
       const grace = (this.time < RULES.graceSeconds || this.truce()) && own; // 초반 보호: 민병대 2배, 점령 불가
       const militia = RULES.cityMilitia * c.size * (0.25 + 0.75 * (c.hp / c.maxHp)) * (own ? 1 : 0.6) * (1 + c.b.bunker * 0.5) * (own ? own.mult.cityDef : 1) * (grace ? 2 : 1);
+      let attPower = 0;
       for (const u of adjacent) {
         if (!u.ground) continue;
-        u.strength -= militia * dt;
+        // 후반 정예 부대는 민병대에 덜 다친다 (방어력 비례)
+        u.strength -= militia * (6 / Math.max(6, UNITS[u.type].def)) * dt;
         if (u.strength <= 0) {
           this.units.delete(u.id);
           this.fx('boom', u.x, u.y, { c: u.owner });
           this.pushLog(`${this.nations[u.owner].title}의 ${UNITS[u.type].name}이(가) ${c.name} 수비대에 궤멸되었습니다.`, u.owner);
-        }
+          if (onTile === u) onTile = null;
+        } else attPower += power(u);
       }
-      // 교전 중이 아닌 공격자만 도시를 때린다
+      // 교전 중이 아닌 공격자가 도시를 때린다 (교전 중이면 15% 만)
       let dps = 0;
       for (const u of attackers) {
-        if (u.fight) continue;
-        const an = this.nations[u.owner];
-        dps += UNITS[u.type].atk * (1 + 0.25 * (an.tier[u.type] - 1)) * (an.mult.atk + this.buff(an, 'atk')) * (u.strength / 100) * (u.type === 'arty' ? 1.6 : u.type === 'navy' ? 1.4 : 1);
+        const an = this.nations[u.owner], U = UNITS[u.type];
+        dps += U.atk * (1 + 0.25 * (this.tierOf(an, u.type) - 1)) * (an.mult.atk + this.buff(an, 'atk')) * (u.strength / 100) * (U.cityMul || 1) * (u.fight ? 0.15 : 1) * (1 + this.projectBonus(an, 'siege'));
       }
-      c.hp = Math.max(0, c.hp - dps * 2.2 * dt / (1 + defenders * 0.5));
-      // 점령: 체력 0 + 아군 지상 수비대 없음 + 적 지상군이 타일 위
-      if (c.hp <= 0 && onTile && defenders === 0 && !onTile.fight && !grace) {
+      c.hp = Math.max(0, c.hp - dps * 2.2 * dt / (1 + Math.min(RULES.siegeDefMax, defenders) * 0.5));
+      // 점령: 체력 0 + 적 지상군이 도시 위 + (수비대 없음 또는 시가전 돌파)
+      const breakIn = defenders === 0 ? !(onTile && onTile.fight) || attPower > 0 : attPower >= defPower * RULES.breakthrough;
+      if (c.hp <= 0 && onTile && breakIn && !grace) {
         if (!c.cap || c.cap.by !== onTile.owner) c.cap = { by: onTile.owner, t: 0 };
-        c.cap.t += dt;
+        c.cap.t += dt * (defenders === 0 ? 1 : 0.5);
         if (c.cap.t >= RULES.captureSeconds) this.captureCity(c, onTile.owner);
       } else {
         c.cap = null;
@@ -1003,7 +1054,7 @@ class Game {
       this.pushLog(`${n.title}이(가) ${pn.title}의 도시 ${c.name}을(를) 점령했습니다!`, byIdx);
       n.stats.conquests++;
       // 점령지 저항 + 세계 여론: 정복은 돈이 바로 되지 않고 평판을 깎는다
-      c.unrest = RULES.unrestSeconds;
+      c.unrest = RULES.unrestSeconds * (1 + this.projectBonus(n, 'unrest'));
       pn.weariness = Math.min(100, pn.weariness + 8);
       n.weariness = Math.min(100, n.weariness + RULES.wearinessPerConquest); // 정복한 쪽도 지친다
       for (const o of this.nations) if (o.idx !== byIdx && o.idx !== prev) Dip.bump(this, byIdx, o.idx, -RULES.conquestOpinion);
@@ -1038,7 +1089,7 @@ class Game {
       let tiles = 0;
       const ai = n.isBot ? this.ai.econ : 1; // 난이도: 컴퓨터 경제 배수
       const bFactory = (1 + this.buff(n, 'factory')) * ai, bResource = (1 + this.buff(n, 'resource')) * ai, bScience = (1 + this.buff(n, 'science')) * ai;
-      for (let i = 0; i < this.territory.length; i++) if (this.territory[i] === n.idx) tiles++;
+      tiles = this._tileCount ? this._tileCount[n.idx] : 0; // 영토는 점령 때만 바뀐다 (recomputeTerritory 에서 센다)
       income += tiles * RULES.tileIncome;
       let grainNeed = 0, grainOut = 0;
       for (const c of this.cities) {
@@ -1090,9 +1141,10 @@ class Game {
       n.mats.grain -= grainNeed * dt;
       const fed = n.mats.grain > 0;
       if (!fed) n.mats.grain = 0;
+      const popCap = 1 + this.projectBonus(n, 'popCap');
       for (const c of this.cities) {
         if (c.owner !== n.idx || c.unrest > 0) continue;
-        const cap = 160 * c.size + 80;
+        const cap = (160 * c.size + 80) * popCap;
         if (fed && grainOut >= grainNeed * 0.8 && n.weariness < 40) c.pop = Math.min(cap, c.pop * (1 + 0.0007 * dt));
         else if (!fed) c.pop = Math.max(20, c.pop * (1 - 0.0008 * dt));
       }
@@ -1256,15 +1308,18 @@ class Game {
       // 특별 집행으로 금고가 두둑해지면 그만큼 빨리 집행한다 (틱당 최대 6건)
       for (let i = 0; i < 6 && this.ministerIndustry(n); i++);
       this.ministerResearch(n);
-      for (let i = 0; i < 6 && this.ministerMilitary(n); i++);
+      const saving = Strikes.minister(this, n); // 미사일이 먼저: 병력 생산이 금고를 비우면 영영 못 쏜다
+      for (let i = 0; !saving && i < 6 && this.ministerMilitary(n); i++);
       // 쓸 곳이 없어 넘치는 금고(부지 포화·부대 상한)는 투자로 돌린다 — 돈이 놀지 않게
       for (const k of ['industry', 'military']) {
-        if (n.pots[k] > 2500) { n.pots.finance += n.pots[k] - 2500; n.pots[k] = 2500; }
+        const cap = k === 'military' && n.flags.strike ? 4000 : 2500; // 비싼 신병종·미사일을 살 수 있게
+        if (n.pots[k] > cap) { n.pots.finance += n.pots[k] - cap; n.pots[k] = cap; }
       }
       this.ministerFinance(n);
       this.updateStats(n);
     }
     Ach.tick(this);
+    Cards.tick(this);
   }
 
   /* ================================================================ 국가 프로젝트 (불가사의) */
@@ -1346,7 +1401,7 @@ class Game {
     if (free < O.cost) return { ok: false, error: `비축이 ${O.cost} 필요합니다 (현재 ${Math.max(0, Math.floor(free))}).` };
     n.cash -= O.cost;
     n.spyReady = this.time + RULES.spyCooldown;
-    const chance = RULES.spyBase + (n.flags.recon ? 0.15 : 0) - (t.flags.recon ? 0.15 : 0) - (this.hasTech(t, 'cyber') ? 0.15 : 0);
+    const chance = RULES.spyBase + this.projectBonus(n, 'spy') + (n.flags.recon ? 0.15 : 0) - (t.flags.recon ? 0.15 : 0) - (this.hasTech(t, 'cyber') ? 0.15 : 0);
     const success = Math.random() < chance;
     if (!success) {
       // 발각: 대상국 신뢰 급락, 제3국도 눈살
@@ -1546,41 +1601,58 @@ class Game {
   // 적 구성에 맞춰 병종을 고른다
   pickUnitType(n) {
     const hasPort = this.cities.some((c) => c.owner === n.idx && c.b.port > 0);
-    const avail = UNIT_ORDER.filter((t) => this.unitUnlocked(n, t) && (t !== 'navy' || hasPort));
-    const mine = { inf: 0, armor: 0, arty: 0, air: 0, navy: 0 };
-    const enemy = { inf: 0, armor: 0, arty: 0, air: 0, navy: 0 };
+    const avail = UNIT_ORDER.filter((t) => this.unitUnlocked(n, t) && (!UNITS[t].naval || hasPort) && !(UNITS[t].max && this.countType(n, t) >= UNITS[t].max));
+    const mine = zeroUnits();
+    const enemy = zeroUnits();
     for (const u of this.units.values()) {
       if (u.owner === n.idx) mine[u.type]++;
       else if (this.nations[u.owner].alive) enemy[u.type]++;
     }
     const myTotal = Object.values(mine).reduce((a, b) => a + b, 0) + 1;
     const enTotal = Object.values(enemy).reduce((a, b) => a + b, 0) + 1;
+    // 상대·내 구성은 계열(보병·기갑·포병·항공·해군)로 묶어 본다
+    const fam = (o) => { const f = { inf: 0, armor: 0, arty: 0, air: 0, navy: 0 }; for (const t of UNIT_ORDER) f[UNITS[t].fam] += o[t] || 0; return f; };
+    const enemyF = fam(enemy);
     const want = { inf: 0.36, armor: 0.26, arty: 0.13, air: 0.15, navy: hasPort ? 0.12 : 0 };
     // 적이 기갑 위주면 항공·포병, 항공 위주면 보병(휴대방공)·항공, 보병 위주면 기갑·포병, 함대 위주면 함대·항공
-    want.navy += enemy.navy / enTotal * (hasPort ? 0.3 : 0);
-    want.air += enemy.navy / enTotal * 0.15;
-    want.air += enemy.armor / enTotal * 0.25;
-    want.arty += enemy.inf / enTotal * 0.15;
-    want.armor += enemy.inf / enTotal * 0.2;
-    want.inf += enemy.air / enTotal * (n.flags.manpads ? 0.3 : 0.05);
-    want.air += enemy.air / enTotal * 0.15;
+    want.navy += enemyF.navy / enTotal * (hasPort ? 0.3 : 0);
+    want.air += enemyF.navy / enTotal * 0.15;
+    want.air += enemyF.armor / enTotal * 0.25;
+    want.arty += enemyF.inf / enTotal * 0.15;
+    want.armor += enemyF.inf / enTotal * 0.2;
+    want.inf += enemyF.air / enTotal * (n.flags.manpads ? 0.3 : 0.05);
+    want.air += enemyF.air / enTotal * 0.15;
     // 지금 내 도시를 실제로 치고 있는 적 구성은 전체 구성보다 두 배 무겁게 본다
     const th = n.threat || this.nationThreat(n);
     if (th.total > 0.3) {
-      const s = th.share;
+      const s = fam(th.share);
       want.air += s.air * 0.5 + s.armor * 0.3 + s.navy * 0.3;
       want.inf += s.air * (n.flags.manpads ? 0.4 : 0) + s.arty * 0.3;
       want.armor += s.inf * 0.4 + s.arty * 0.2 - s.air * 0.3 - s.navy * 0.2;
       want.arty += s.inf * 0.2 - s.air * 0.3;
       want.navy += hasPort ? s.navy * 0.4 : 0;
-      for (const t of UNIT_ORDER) want[t] = Math.max(0, want[t]);
+      for (const t of Object.keys(want)) want[t] = Math.max(0, want[t]);
     }
+    // 과학으로 열린 병종에 계열 몫을 나눠 준다: 구형 → 신형
+    const split = (f, parts) => { const w = want[f]; for (const [t, k] of parts) if (avail.includes(t)) { want[t] = w * k; want[f] -= w * k; } };
+    split('armor', [['robot', 0.55], ['titan', 0.15]]);
+    split('arty', [['missile', 0.55]]);
+    split('air', [['bomber', 0.3], ['drone', 0.35]]);
+    split('navy', [['sub', 0.45]]);
+    if (avail.includes('robot')) { want.robot += want.inf * 0.25; want.inf *= 0.75; } // 로봇이 보병 일부를 대신한다
     let best = 'inf', bestGap = -Infinity;
     for (const t of avail) {
-      const gap = want[t] - mine[t] / myTotal;
+      const gap = (want[t] || 0) - mine[t] / myTotal;
       if (gap > bestGap) { bestGap = gap; best = t; }
     }
     return best;
+  }
+
+  countType(n, type) {
+    let k = 0;
+    for (const u of this.units.values()) if (u.owner === n.idx && u.type === type) k++;
+    for (const q of n.queue) if (q.type === type) k += q.count;
+    return k;
   }
 
   // 한 번 편성했으면 true
@@ -1594,13 +1666,16 @@ class Game {
     const cost = UNITS[type].cost;
     if (!this.canSpend(n, 'military', cost)) return false;
     // 병영이 있는 도시 중 위협이 큰 곳 → 없으면 수도. 함대는 항구가 있는 해안 도시에서만.
-    const my = this.cities.filter((c) => c.owner === n.idx && (type === 'navy' ? c.b.port > 0 : (c.b.barracks > 0 || c.id === n.capitalId)));
+    const my = this.cities.filter((c) => c.owner === n.idx && (UNITS[type].naval ? c.b.port > 0 : (c.b.barracks > 0 || c.id === n.capitalId)));
     if (!my.length) return false;
+    // 포위된 도시에서는 병력을 뽑을 수 없다 — 다른 도시에서 편성해 구원하러 간다
+    const safe = my.filter((c) => !this.besieged(c));
+    if (safe.length) my.splice(0, my.length, ...safe);
     my.sort((a, b) => this.threatOf(b, n.idx) - this.threatOf(a, n.idx));
     const city = my[0];
     // 포위된 도시에서는 한 기씩 내보내 각개격파당하지 않도록, 3기 분을 모아 한꺼번에 편성한다
     const threatened = this.threatOf(city, n.idx) > 0.5;
-    const batch = threatened ? 3 : 1;
+    const batch = threatened && cost <= 600 ? 3 : 1; // 비싼 신병종은 한 기씩
     if (threatened && !this.canSpend(n, 'military', cost * batch)) return false;
     const mission = threatened ? 'defend' : this.pickMission(n);
     const k = Math.min(batch, RULES.maxUnitsPerNation - count);
@@ -1617,7 +1692,14 @@ class Game {
       if (c.owner !== n.idx || c.unrest > 0) continue;
       f += c.b.factory; b += c.b.barracks;
     }
-    return (RULES.prodBase + f * RULES.prodPerFactory * n.mult.factory + b * RULES.prodPerBarracks) * (n.isBot ? this.ai.econ : 1);
+    const raw = RULES.prodBase + f * RULES.prodPerFactory * n.mult.factory + b * RULES.prodPerBarracks;
+    // 초과분은 제곱근으로만 — 후반에도 병력 보충에 시간이 걸려야 전투에 이긴 보람이 있다
+    const soft = raw <= RULES.prodSoft ? raw : RULES.prodSoft + Math.sqrt(raw - RULES.prodSoft);
+    return soft * (1 + this.projectBonus(n, 'prod')) * (n.isBot ? this.ai.econ : 1);
+  }
+  // 최근 5초 안에 적의 공격을 받은 도시
+  besieged(c) {
+    return c.siege > 0 && this.time - c.siege < 5;
   }
   tickProduction(dt) {
     for (const n of this.nations) {
@@ -1625,14 +1707,14 @@ class Game {
       n.prodRate = this.prodRate(n);
       const q = n.queue[0];
       if (!q) continue;
-      q.done += n.prodRate * dt;
+      q.done += Math.min(n.prodRate, q.need / (RULES.prodMinSeconds * q.count)) * dt;
       if (q.done < q.need) continue;
       n.queue.shift();
       const def = UNITS[q.type];
       // 주문한 도시를 잃었으면 다른 병영 도시(함대는 항구)나 수도에서 나온다. 없으면 국방 금고로 환불.
       let city = this.cityById.get(q.city);
       const ok = (c) => c && c.owner === n.idx && (def.naval ? c.b.port > 0 : (c.b.barracks > 0 || c.id === n.capitalId));
-      if (!ok(city)) city = this.cities.find(ok) || null;
+      if (!ok(city) || this.besieged(city)) city = this.cities.find((c) => ok(c) && !this.besieged(c)) || (ok(city) ? city : this.cities.find(ok)) || null;
       if (!city) { n.pots.military += q.cost; n.cash += q.cost; continue; } // 환불 (계약 때 낸 돈을 돌려준다)
       for (let i = 0; i < q.count; i++) {
         const u = this.spawnUnit(n, q.type, city);
@@ -1730,9 +1812,12 @@ class Game {
     Decisions.tick(this, dt);
     Council.tick(this, dt);
     this.tickProduction(dt);
+    Quests.tick(this, dt);
+    Crisis.tick(this, dt);
+    Strikes.tick(this);
     for (const n of this.nations) if (n.buffs.length) n.buffs = n.buffs.filter((b) => b.until > this.time);
     // 피로도 회복 — 평화 기념관의 회복 보너스는 30초 이상 교전이 없을 때만 (전쟁을 편하게 해 주는 장치가 아니다)
-    for (const n of this.nations) if (n.weariness > 0) n.weariness = Math.max(0, n.weariness - RULES.wearinessDecay * (1 + (n.flags.civil ? 0.5 : 0) + (this.time - (n._fightAt || -999) > 30 ? this.projectBonus(n, 'wearinessDecay') : 0)) * dt);
+    for (const n of this.nations) if (n.weariness > 0) n.weariness = Math.max(0, n.weariness - RULES.wearinessDecay * (1 + (n.flags.civil ? 0.5 : 0) + this.projectBonus(n, 'calm') + (this.time - (n._fightAt || -999) > 30 ? this.projectBonus(n, 'wearinessDecay') : 0)) * dt);
     this._histClock += dt;
     if (this._histClock >= RULES.histEvery) {
       this._histClock = 0;
@@ -1758,10 +1843,10 @@ class Game {
     }
     const grid = this.buildUnitGrid();
     this.tickCombat(dt, grid);
-    this.tickCities(dt, grid);
+    this.tickCities(dt);
     // 병영 도시에 주둔한 아군은 서서히 보충된다 (함대는 항구 앞바다에서)
     for (const u of this.units.values()) {
-      if (u.fight || u.path || u.strength >= 100) continue;
+      if (u.strength >= 100 || u.fight || u.path) continue;
       if (u.naval) {
         const port = this.cities.find((c) => c.owner === u.owner && c.b.port > 0 && cheb(c.x, c.y, u.tx, u.ty) <= 3);
         if (port) u.strength = Math.min(100, u.strength + RULES.reinforce * (1 + port.b.port * 0.3) * dt);
@@ -1799,7 +1884,7 @@ class Game {
     for (const n of this.nations) this.updateStats(n);
     const ranked = this.nations.slice().sort((a, b) => (b.alive - a.alive) || (b.stats.score - a.stats.score));
     if (winnerNation) { const i = ranked.indexOf(winnerNation); if (i > 0) { ranked.splice(i, 1); ranked.unshift(winnerNation); } }
-    this.ranking = ranked.map((n) => ({ id: n.id, name: n.name, title: n.title, idx: n.idx, score: n.stats.score, alive: n.alive, cities: n.stats.cities, tiles: n.stats.tiles, kills: n.stats.kills, losses: n.stats.losses, captures: n.stats.captures, techs: n.techs.length }));
+    this.ranking = ranked.map((n) => ({ id: n.id, name: n.name, title: n.title, idx: n.idx, score: n.stats.score, alive: n.alive, cities: n.stats.cities, tiles: n.stats.tiles, kills: n.stats.kills, losses: n.stats.losses, captures: n.stats.captures, techs: n.techs.length, quests: n.stats.quests || 0, relics: n.stats.relics || 0 }));
     this.winner = ranked[0].id;
     this.hist.t.push(Math.round(this.time));
     this.hist.s.push(this.nations.map((n) => n.alive ? Math.round(n.stats.score) : 0));
@@ -1826,6 +1911,8 @@ class Game {
           budget: n.budget, doctrine: n.doctrine, attackTarget: n.attackTarget, industry: n.industry, portfolio: n.portfolio, liquidate: n.liquidate, autoReserve: n.autoReserve, autoCabinet: n.autoCabinet,
           weariness: Math.round(n.weariness), nukeReady: Math.round(n.nukeReady), spyReady: Math.round(n.spyReady),
           ach: n.ach, project: n.projectTarget,
+          cards: n.cards, offer: n.isBot ? null : n.cardOffer, strikeReady: Math.round(n.strikeReady), autoStrike: n.autoStrike,
+          quest: n.quest ? { i: n.quest.icon, x: n.quest.text, c: n.quest.cur || 0, b: n.quest.base, g: n.quest.goal, u: n.quest.u, h: n.quest.id === 'calm' ? 1 : 0, r: n.quest.reward } : null, qs: n.questStreak, qd: n.questDone,
           prod: r1(n.prodRate), queue: n.queue.map((q, i) => ({ t: q.type, n: q.count, p: i === 0 ? Math.min(100, Math.floor((q.done / q.need) * 20) * 5) : 0 })), // 진행률은 5% 단위 — 매초 바뀌는 값을 줄인다
           buffs: n.buffs.map((b) => ({ k: b.k, v: Math.round(b.v * 100), n: b.name, u: Math.round(b.until) })),
           decision: n.decision ? { id: n.decision.id, name: n.decision.name, text: n.decision.text, u: Math.round(this.time + n.decision.left), options: n.decision.options } : null,
@@ -1865,6 +1952,7 @@ class Game {
       dip: Dip.publicState(this),
       council: Council.publicState(this),
       news: this.news,
+      crisis: this.crisis, // 시작 위치·시각만 — 움직임은 브라우저가 계산
       projects: Object.fromEntries(Object.values(this.projects).map((p) => [p.id, { o: p.owner, d: p.done ? 1 : 0, c: p.city, prog: Object.fromEntries(Object.entries(p.prog).map(([k, v]) => [k, Math.round(v / 10) * 10])) }])), // 10 단위 — 2초마다 바뀌는 값을 덜 보낸다
       econT: ec.econT,
       nations: ec.nations,
@@ -1883,7 +1971,7 @@ class Game {
   static constants() {
     return {
       TERRAIN, UNITS, UNIT_ORDER, COUNTER, BUILDINGS, BUILDING_ORDER, MAX_BUILDING_LEVEL, MATERIALS, STOCKS, STOCK_ORDER, TECHS, TECH_ORDER: D.TECH_ORDER, FUTURE: D.FUTURE, RULES,
-      RESOURCES: D.RESOURCES, PROJECTS, PROJECT_ORDER, SPY_OPS, ACHIEVEMENTS: Ach.publicList(), DIFFICULTY: D.DIFFICULTY,
+      RESOURCES: D.RESOURCES, PROJECTS, PROJECT_ORDER, SPY_OPS, ACHIEVEMENTS: Ach.publicList(), DIFFICULTY: D.DIFFICULTY, CARDS: Cards.publicList(),
       RESOLUTIONS: Object.fromEntries(Object.values(Council.RESOLUTIONS).map((r) => [r.id, { name: r.name, desc: r.desc }])),
     };
   }

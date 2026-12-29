@@ -35,23 +35,41 @@ const RESOURCES = {
 // atk/def 는 티어 1 기준이고 기술로 티어가 오르면 (1 + 0.25×(tier−1)) 배.
 // range 는 체비쇼프 거리. flying 은 지형을 무시하고 바다도 건넌다.
 // naval 은 바다 타일로만 다니고 항구가 있는 해안 도시에서만 편성된다. 사거리 3 함포로 해안 도시·지상군을 포격한다.
+// fam: 티어 계열(기술의 tier 효과가 어느 병종에 붙는지). cityMul: 도시를 때릴 때 피해 배수. noAir: 항공기를 못 친다.
+// aaMul: 방공포대에 맞는 피해 배수(스텔스). max: 국가당 보유 상한.
 const UNITS = {
-  inf:   { id: 'inf',   name: '보병사단',   cost: 150, upkeep: 0.35, atk: 4,  def: 6, speed: 1.0, range: 1, tech: null,        ground: true },
-  armor: { id: 'armor', name: '기갑사단',   cost: 360, upkeep: 0.95, atk: 9,  def: 8, speed: 1.6, range: 1, tech: 'mech',      ground: true },
-  arty:  { id: 'arty',  name: '포병여단',   cost: 300, upkeep: 0.65, atk: 8,  def: 3, speed: 0.9, range: 3, tech: 'artillery', ground: true },
-  air:   { id: 'air',   name: '항공전대',   cost: 520, upkeep: 1.45, atk: 10, def: 5, speed: 6.0, range: 2, tech: 'aviation',  ground: false, flying: true },
-  navy:  { id: 'navy',  name: '구축함대',   cost: 480, upkeep: 1.2,  atk: 9,  def: 8, speed: 2.4, range: 3, tech: 'naval',     ground: false, naval: true },
+  inf:     { id: 'inf',     name: '보병사단',     fam: 'inf',   cost: 150,  upkeep: 0.35, atk: 4,  def: 6,   speed: 1.0, range: 1, tech: null,          ground: true },
+  armor:   { id: 'armor',   name: '기갑사단',     fam: 'armor', cost: 360,  upkeep: 0.95, atk: 9,  def: 8,   speed: 1.6, range: 1, tech: 'mech',        ground: true },
+  arty:    { id: 'arty',    name: '포병여단',     fam: 'arty',  cost: 300,  upkeep: 0.65, atk: 8,  def: 3,   speed: 0.9, range: 3, tech: 'artillery',   ground: true, noAir: true, cityMul: 1.6 },
+  air:     { id: 'air',     name: '항공전대',     fam: 'air',   cost: 520,  upkeep: 1.45, atk: 10, def: 5,   speed: 6.0, range: 2, tech: 'aviation',    ground: false, flying: true },
+  navy:    { id: 'navy',    name: '구축함대',     fam: 'navy',  cost: 480,  upkeep: 1.2,  atk: 9,  def: 8,   speed: 2.4, range: 3, tech: 'naval',       ground: false, naval: true, cityMul: 1.4 },
+  // ---- 과학으로 열리는 병종
+  missile: { id: 'missile', name: '미사일여단',   fam: 'arty',  cost: 540,  upkeep: 1.2,  atk: 10, def: 2,   speed: 0.8, range: 4, tech: 'rocket',      ground: true, noAir: true, cityMul: 2.6 },
+  sub:     { id: 'sub',     name: '공격잠수함',   fam: 'navy',  cost: 620,  upkeep: 1.4,  atk: 13, def: 7,   speed: 2.6, range: 3, tech: 'missileship', ground: false, naval: true, noAir: true, cityMul: 1.6 },
+  drone:   { id: 'drone',   name: '드론편대',     fam: 'air',   cost: 300,  upkeep: 0.7,  atk: 7,  def: 2.5, speed: 5.0, range: 3, tech: 'drones',      ground: false, flying: true, cityMul: 0.8 },
+  robot:   { id: 'robot',   name: '전투로봇사단', fam: 'armor', cost: 780,  upkeep: 1.6,  atk: 13, def: 13,  speed: 1.7, range: 1, tech: 'ai',          ground: true, cityMul: 1.2 },
+  bomber:  { id: 'bomber',  name: '스텔스폭격대', fam: 'air',   cost: 950,  upkeep: 2.4,  atk: 13, def: 5,   speed: 4.5, range: 2, tech: 'stealth',     ground: false, flying: true, cityMul: 3.0, aaMul: 0.4 },
+  titan:   { id: 'titan',   name: '타이탄',       fam: 'armor', cost: 2400, upkeep: 5.0,  atk: 30, def: 28,  speed: 1.1, range: 2, tech: 'nanofab',     ground: true, cityMul: 2.0, max: 3 },
 };
-const UNIT_ORDER = ['inf', 'armor', 'arty', 'air', 'navy'];
+const UNIT_ORDER = ['inf', 'armor', 'arty', 'air', 'navy', 'missile', 'sub', 'drone', 'robot', 'bomber', 'titan'];
 
 // 상성표 [공격자][방어자] — 기술로 바뀌는 칸은 game.counterMult 에서 보정한다. 0 = 공격 불가.
-const COUNTER = {
-  inf:   { inf: 1.0, armor: 0.55, arty: 1.6, air: 0.35, navy: 0.0 },
-  armor: { inf: 1.5, armor: 1.0,  arty: 1.4, air: 0.25, navy: 0.0 },
-  arty:  { inf: 1.3, armor: 1.0,  arty: 1.0, air: 0.0,  navy: 0.9 },
-  air:   { inf: 1.1, armor: 1.5,  arty: 1.4, air: 1.0,  navy: 1.3 },
-  navy:  { inf: 1.2, armor: 1.0,  arty: 1.3, air: 0.7,  navy: 1.0 },
+const COUNTER_COLS = ['inf', 'armor', 'arty', 'air', 'navy', 'missile', 'sub', 'drone', 'robot', 'bomber', 'titan'];
+const COUNTER_ROWS = {
+  //        inf   armor arty  air   navy  miss  sub   drone robot bomb  titan
+  inf:     [1.0,  0.55, 1.6,  0.35, 0.0,  1.6,  0.0,  0.8,  0.4,  0.15, 0.25],
+  armor:   [1.5,  1.0,  1.4,  0.25, 0.0,  1.6,  0.0,  0.4,  0.75, 0.1,  0.5],
+  arty:    [1.3,  1.0,  1.0,  0.0,  0.9,  1.2,  0.2,  0.0,  0.9,  0.0,  0.8],
+  air:     [1.1,  1.5,  1.4,  1.0,  1.3,  1.5,  0.5,  1.6,  1.1,  1.8,  0.8],
+  navy:    [1.2,  1.0,  1.3,  0.7,  1.0,  1.1,  1.2,  1.1,  0.9,  0.5,  0.7],
+  missile: [1.1,  1.2,  1.4,  0.0,  1.2,  1.3,  0.4,  0.0,  1.2,  0.0,  1.4],
+  sub:     [0.7,  0.7,  0.9,  0.0,  1.6,  1.0,  1.1,  0.0,  0.7,  0.0,  0.8],
+  drone:   [1.2,  1.5,  1.6,  0.4,  0.9,  1.8,  0.3,  1.0,  1.1,  0.4,  0.7],
+  robot:   [1.7,  1.3,  1.6,  0.45, 0.0,  1.8,  0.0,  0.9,  1.0,  0.2,  0.7],
+  bomber:  [1.4,  1.5,  1.6,  0.2,  1.5,  1.8,  0.6,  0.2,  1.3,  0.2,  1.3],
+  titan:   [1.8,  1.5,  1.6,  0.7,  0.8,  1.6,  0.3,  1.3,  1.4,  0.5,  1.0],
 };
+const COUNTER = Object.fromEntries(Object.entries(COUNTER_ROWS).map(([a, r]) => [a, Object.fromEntries(COUNTER_COLS.map((k, i) => [k, r[i]]))]));
 
 /* ------------------------------------------------------------------ 건물 */
 // 도시마다 부지(slots)가 있고, 산업부 장관이 정책 비율에 맞춰 자동으로 짓는다.
@@ -111,11 +129,11 @@ const TECHS = {
   fortification: { id: 'fortification', name: '요새화',       era: 1, cost: 140, req: [],                      col: 0, row: 6, effects: { building: 'bunker', mult: { cityDef: 0.15 } }, desc: '벙커 건설 가능, 도시 방어 +15%' },
   finance:       { id: 'finance',       name: '금융공학',     era: 1, cost: 190, req: [],                      col: 0, row: 7, effects: { building: 'exchange', mult: { dividend: 0.15 } }, desc: '거래소 건설 가능, 배당 +15%' },
   naval:         { id: 'naval',         name: '해군 공학',    era: 1, cost: 210, req: [],                      col: 0, row: 8, effects: { unit: 'navy', building: 'port' },               desc: '항구 건설·구축함대 편성 (해안 도시)' },
-  missileship:   { id: 'missileship',   name: '미사일 구축함', era: 2, cost: 470, req: ['naval', 'radio'],     col: 1, row: 8, effects: { tier: 'navy', mult: { navyRange: 1 } },        desc: '함대 티어 +1, 함포 사거리 +1' },
+  missileship:   { id: 'missileship',   name: '미사일 구축함', era: 2, cost: 470, req: ['naval', 'radio'],     col: 1, row: 8, effects: { unit: 'sub', tier: 'navy', mult: { navyRange: 1 } },        desc: '공격잠수함 편성. 함대 티어 +1, 함포 사거리 +1' },
   carrier:       { id: 'carrier',       name: '항모 전단',    era: 3, cost: 1200, req: ['missileship', 'jet'],  col: 3, row: 8, effects: { tier: 'navy', mult: { airDef: 0.1, speed: 0.05 } }, desc: '함대 티어 +1, 대공 +10%, 속도 +5%' },
   // ---- 2시대
   composite:     { id: 'composite',     name: '복합장갑',     era: 2, cost: 460, req: ['mech'],                col: 1, row: 0, effects: { tier: 'armor' },                              desc: '기갑 티어 +1 (공·방 +25%)' },
-  rocket:        { id: 'rocket',        name: '로켓공학',     era: 2, cost: 450, req: ['artillery'],           col: 1, row: 1, effects: { tier: 'arty', mult: { artyRange: 1 } },       desc: '포병 티어 +1, 사거리 +1' },
+  rocket:        { id: 'rocket',        name: '로켓공학',     era: 2, cost: 450, req: ['artillery'],           col: 1, row: 1, effects: { unit: 'missile', tier: 'arty', mult: { artyRange: 1 } },       desc: '미사일여단 편성 (장거리 도시 타격). 포병 티어 +1, 사거리 +1' },
   jet:           { id: 'jet',           name: '제트엔진',     era: 2, cost: 480, req: ['aviation'],            col: 1, row: 2, effects: { tier: 'air' },                                desc: '항공 티어 +1' },
   electronics:   { id: 'electronics',   name: '전자공학',     era: 2, cost: 380, req: ['radio'],               col: 1, row: 3, effects: { mult: { science: 0.30 } },                    desc: '연구소 효율 +30%' },
   automation:    { id: 'automation',    name: '자동화',       era: 2, cost: 520, req: ['massprod'],            col: 1, row: 4, effects: { mult: { factory: 0.30 } },                    desc: '공장 생산 +30%' },
@@ -128,10 +146,10 @@ const TECHS = {
   manpads:       { id: 'manpads',       name: '휴대 방공',    era: 2, cost: 400, req: ['radar'],               col: 2, row: 3, effects: { flag: 'manpads' },                            desc: '보병의 대공 전투력 정상화' },
   // ---- 3시대
   mbt3:          { id: 'mbt3',          name: '3.5세대 전차', era: 3, cost: 1050, req: ['composite', 'computers'], col: 3, row: 0, effects: { tier: 'armor' },                        desc: '기갑 티어 +1' },
-  precision:     { id: 'precision',     name: '정밀유도',     era: 3, cost: 1100, req: ['rocket', 'computers'], col: 3, row: 1, effects: { tier: 'arty', mult: { artyRange: 1 } },    desc: '포병 티어 +1, 사거리 +1' },
-  stealth:       { id: 'stealth',       name: '스텔스',       era: 3, cost: 1150, req: ['jet', 'radar'],        col: 3, row: 2, effects: { tier: 'air' },                              desc: '항공 티어 +1' },
-  drones:        { id: 'drones',        name: '드론',         era: 3, cost: 950,  req: ['computers', 'aviation'], col: 3, row: 3, effects: { tier: 'inf', mult: { atk: 0.10 } },      desc: '보병 티어 +1, 전군 공격 +10%' },
-  ai:            { id: 'ai',            name: '인공지능',     era: 3, cost: 1400, req: ['computers', 'automation'], col: 3, row: 4, effects: { mult: { science: 0.40, factory: 0.20, atk: 0.10 } }, desc: '연구 +40%, 공장 +20%, 공격 +10%' },
+  precision:     { id: 'precision',     name: '정밀유도',     era: 3, cost: 1100, req: ['rocket', 'computers'], col: 3, row: 1, effects: { flag: 'strike', tier: 'arty', mult: { artyRange: 1 } },    desc: '순항미사일 타격 (도시 카드·위임). 포병 티어 +1, 사거리 +1' },
+  stealth:       { id: 'stealth',       name: '스텔스',       era: 3, cost: 1150, req: ['jet', 'radar'],        col: 3, row: 2, effects: { unit: 'bomber', tier: 'air' },                              desc: '스텔스폭격대 편성 (방공망 회피·도시 폭격). 항공 티어 +1' },
+  drones:        { id: 'drones',        name: '드론',         era: 3, cost: 950,  req: ['computers', 'aviation'], col: 3, row: 3, effects: { unit: 'drone', tier: 'inf', mult: { atk: 0.10 } },      desc: '드론편대 편성. 보병 티어 +1, 전군 공격 +10%' },
+  ai:            { id: 'ai',            name: '인공지능',     era: 3, cost: 1400, req: ['computers', 'automation'], col: 3, row: 4, effects: { unit: 'robot', mult: { science: 0.40, factory: 0.20, atk: 0.10 } }, desc: '전투로봇사단 편성. 연구 +40%, 공장 +20%, 공격 +10%' },
   fusion:        { id: 'fusion',        name: '핵융합',       era: 3, cost: 1600, req: ['ai', 'petrochem'],     col: 3, row: 5, effects: { mult: { income: 0.25, upkeep: -0.20 } },   desc: '국가 수입 +25%, 유지비 −20%' },
   satellites:    { id: 'satellites',    name: '위성 통신',    era: 3, cost: 1250, req: ['rocket', 'electronics'], col: 3, row: 6, effects: { mult: { dividend: 0.20, def: 0.10, speed: 0.10 } }, desc: '배당 +20%, 전군 방어 +10%, 속도 +10%' },
   cyber:         { id: 'cyber',         name: '사이버전',     era: 3, cost: 1000, req: ['computers'],           col: 3, row: 7, effects: { mult: { cityDef: 0.20, income: 0.10 } },   desc: '도시 방어 +20%, 수입 +10%' },
@@ -146,12 +164,12 @@ const TECHS = {
   civil:         { id: 'civil',         name: '시민 사회',    era: 2, cost: 520, req: ['radio'],                col: 2, row: 9, effects: { flag: 'civil', mult: { income: 0.05 } },      desc: '전쟁 피로 회복 +50%, 세수 +5%' },
   // ---- 4시대 (미래)
   railgun:       { id: 'railgun',       name: '레일건 전차',  era: 4, cost: 2200, req: ['mbt3', 'fusion'],      col: 4, row: 0, effects: { tier: 'armor', mult: { atk: 0.05 } },        desc: '기갑 티어 +1, 전군 공격 +5%' },
-  hypersonic:    { id: 'hypersonic',    name: '극초음속 미사일', era: 4, cost: 2300, req: ['precision', 'satellites'], col: 4, row: 1, effects: { tier: 'arty', mult: { artyRange: 1 } }, desc: '포병 티어 +1, 사거리 +1' },
+  hypersonic:    { id: 'hypersonic',    name: '극초음속 미사일', era: 4, cost: 2300, req: ['precision', 'satellites'], col: 4, row: 1, effects: { flag: 'hyper', tier: 'arty', mult: { artyRange: 1 } }, desc: '순항미사일 요격 불가·위력 +50%. 포병 티어 +1, 사거리 +1' },
   sixthgen:      { id: 'sixthgen',      name: '6세대 전투기', era: 4, cost: 2300, req: ['stealth', 'ai'],       col: 4, row: 2, effects: { tier: 'air' },                                desc: '항공 티어 +1' },
   exosuit:       { id: 'exosuit',       name: '외골격 보병',  era: 4, cost: 2100, req: ['drones', 'robotics'],  col: 4, row: 3, effects: { tier: 'inf', mult: { def: 0.10 } },           desc: '보병 티어 +1, 전군 방어 +10%' },
   quantum:       { id: 'quantum',       name: '양자 컴퓨터',  era: 4, cost: 2400, req: ['ai', 'banking'],       col: 4, row: 4, effects: { mult: { science: 0.50, dividend: 0.20 } },    desc: '연구 +50%, 배당 +20%' },
-  nanofab:       { id: 'nanofab',       name: '나노 제조',    era: 4, cost: 2600, req: ['fusion', 'robotics'],  col: 4, row: 5, effects: { mult: { factory: 0.40, upkeep: -0.10 } },     desc: '공장 생산 +40%, 유지비 −10%' },
-  orbital:       { id: 'orbital',       name: '궤도 방어망',  era: 4, cost: 2200, req: ['satellites', 'radar'], col: 4, row: 6, effects: { mult: { airDef: 0.30, cityDef: 0.20 } },     desc: '대공 방어 +30%, 도시 방어 +20%' },
+  nanofab:       { id: 'nanofab',       name: '나노 제조',    era: 4, cost: 2600, req: ['fusion', 'robotics'],  col: 4, row: 5, effects: { unit: 'titan', mult: { factory: 0.40, upkeep: -0.10 } },     desc: '거대 보행병기 타이탄 편성 (국가당 3기). 공장 +40%, 유지비 −10%' },
+  orbital:       { id: 'orbital',       name: '궤도 방어망',  era: 4, cost: 2200, req: ['satellites', 'radar'], col: 4, row: 6, effects: { flag: 'shield', mult: { airDef: 0.30, cityDef: 0.20 } },     desc: '적 순항미사일 30% 요격. 대공 방어 +30%, 도시 방어 +20%' },
   smartcity:     { id: 'smartcity',     name: '스마트 시티',  era: 4, cost: 2200, req: ['cyber', 'civil'],      col: 4, row: 7, effects: { mult: { income: 0.20 } },                     desc: '세수 +20%' },
   arsenal:       { id: 'arsenal',       name: '무장 함대',    era: 4, cost: 2200, req: ['carrier', 'precision'], col: 4, row: 8, effects: { tier: 'navy', mult: { navyRange: 1 } },      desc: '함대 티어 +1, 함포 사거리 +1' },
   space:         { id: 'space',         name: '우주 개발',    era: 4, cost: 2500, req: ['satellites', 'fusion'], col: 4, row: 9, effects: { mult: { science: 0.25, income: 0.10, speed: 0.05 } }, desc: '연구 +25%, 세수 +10%, 속도 +5%' },
@@ -181,7 +199,7 @@ const RULES = {
   wearinessPerLossHome: 3, // 제 땅을 지키다 잃으면 덜 지친다
   wearinessPerKill: 0.8,   // 제 땅(또는 동맹 땅)에서 적 1기 격멸당
   wearinessPerKillAbroad: 2.5, // 남의 땅에서 격멸당 — 침략군은 이겨도 지친다
-  wearinessPerConquest: 6, // 적 도시를 점령한 쪽의 피로도
+  wearinessPerConquest: 9, // 적 도시를 점령한 쪽의 피로도
   wearinessDecay: 0.12,    // 초당 회복
   wearinessIncomeMax: 0.5, // 피로도 100 이면 세수 −50%
   unrestSeconds: 150,      // 점령지 저항 기간: 수입 0, 인구 감소. 아군 지상군이 주둔하면 2배 빨리 안정
@@ -198,6 +216,8 @@ const RULES = {
   cashToScience: 0.12,     // 연구 예산 1원 → 과학 포인트
   cityRadius: [0, 5, 7, 9],// 도시 규모별 영토 반경
   captureSeconds: 9,       // 도시 체력 0 + 지상군 점거 유지 시간
+  siegeDefMax: 3,          // 도시 피해를 줄여 주는 수비대는 이만큼까지만 센다 (수비대를 쌓아 무적이 되지 않게)
+  breakthrough: 2.0,       // 도시 체력 0 에서 공격측 인접 지상 전력이 수비측의 이 배수 이상이면 시가전 중에도 점령이 진행된다
   cityHpBase: 260,
   cityHpPerSize: 140,
   cityRegen: 3.5,          // 초당 도시 체력 회복 (적 미접촉 시)
@@ -214,6 +234,10 @@ const RULES = {
   prodPerBarracks: 0.4,    // 병영 1단계당 생산력
   prodNeed: 0.1,           // 부대 1기에 필요한 생산 포인트 = 모병비 × 이 값 (보병 15, 기갑 36, 항공 52)
   prodQueueMax: 3,         // 대기열 최대 건수 (넘치는 돈은 국방 금고에 남는다)
+  prodSoft: 8,             // 생산력이 이 값을 넘으면 초과분은 제곱근으로만 는다 (후반에 부대가 즉석에서 쏟아지지 않게)
+  prodMinSeconds: 4,       // 아무리 공장이 많아도 1기에 이만큼은 걸린다
+  // ---- 순항미사일 (정밀유도 기술)
+  strikeCost: 450, strikeCooldown: 45, strikeSpeed: 20, strikeCity: 0.35, strikeUnit: 38, strikeAA: 0.12, strikeShield: 0.3, strikeWeary: 1.5,
   // ---- 재미 요소
   projectShare: 0.4,       // 프로젝트 추진 중 산업 예산 유입분 중 프로젝트로 가는 비율 (나머지로 공장을 짓는다)
   projectPrestige: 0.5,    // 완성한 프로젝트 비용 × 이 비율이 국력(위신)에 더해진다
@@ -253,12 +277,15 @@ const SPY_OPS = {
 //        사람이 먼저 그 컴퓨터를 공격 대상으로 정했으면 난이도와 상관없이 보복한다.
 const DIFFICULTY = [
   { id: 'easy',   name: '쉬움',   econ: 0.8,  aggr: 0.5,  peace: 25, huntAfter: Infinity, huntRatio: Infinity, desc: '컴퓨터 경제 80% · 내가 먼저 공격 대상으로 정하지 않으면 컴퓨터도 나를 공격하지 않습니다' },
-  { id: 'normal', name: '보통',   econ: 1.0,  aggr: 0.8,  peace: 12, huntAfter: 480, huntRatio: 1.0, desc: '컴퓨터 경제 100% · 8분이 지나 나보다 강한 컴퓨터는 나를 노릴 수 있습니다' },
+  { id: 'normal', name: '보통',   econ: 1.0,  aggr: 0.7,  peace: 12, huntAfter: 600, huntRatio: 1.25, desc: '컴퓨터 경제 100% · 10분이 지나 나보다 1.25배 강한 컴퓨터는 나를 노릴 수 있습니다' },
   { id: 'hard',   name: '어려움', econ: 1.1,  aggr: 0.9,  peace: 0,  huntAfter: 0,   huntRatio: 0,   desc: '컴퓨터 경제 110% · 약한 나라를 언제든 노립니다' },
 ];
 
 const NATION_COLORS = ['#3b82f6', '#ef4444', '#22c55e', '#f59e0b', '#a855f7', '#06b6d4', '#ec4899', '#84cc16'];
 const NATION_NAMES = ['북방연방', '남부공화국', '동해연합', '서부왕국', '중원제국', '해양동맹', '고원공화국', '삼각주연방'];
+
+// 화면에서 온 이름으로 찾는 표: '__proto__'·'constructor' 같은 이름이 통과하지 않게 상속을 끊는다
+for (const table of [UNITS, BUILDINGS, STOCKS, TECHS, PROJECTS, SPY_OPS]) Object.setPrototypeOf(table, null);
 
 module.exports = {
   TERRAIN, RESOURCES, UNITS, UNIT_ORDER, COUNTER, BUILDINGS, BUILDING_ORDER, MAX_BUILDING_LEVEL,

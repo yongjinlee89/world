@@ -158,4 +158,28 @@ ICONS.mini = {
     c.restore();
   },
 };
+// ---- 과학으로 열리는 병종
+// 미사일: 비스듬히 솟은 미사일 두 발
+ICONS.missile = (ctx, cx, cy, s, color) => base(ctx, cx, cy, s, color, (c) => {
+  c.fillStyle = color;
+  for (const x of [-4, 4]) { c.save(); c.translate(x, 0); c.rotate(0.35); c.beginPath(); c.moveTo(0, -10); c.quadraticCurveTo(3, -6, 2.6, -2); c.lineTo(2.6, 5); c.lineTo(5, 8.5); c.lineTo(-5, 8.5); c.lineTo(-2.6, 5); c.lineTo(-2.6, -2); c.quadraticCurveTo(-3, -6, 0, -10); c.fill(); c.restore(); }
+});
+ICONS.sub = (ctx, cx, cy, s, color) => base(ctx, cx, cy, s, color, (c) => {
+  c.fillStyle = color; c.beginPath(); c.roundRect(-10, -1, 20, 7, 3.5); c.fill(); c.fillRect(-2, -6, 6, 6); c.fillRect(1, -10, 1.6, 5); c.fillRect(-11.5, -2, 2, 9);
+});
+ICONS.drone = (ctx, cx, cy, s, color) => base(ctx, cx, cy, s, color, (c) => {
+  c.strokeStyle = color; c.fillStyle = color; c.lineWidth = 1.8; c.beginPath(); c.moveTo(-6, -6); c.lineTo(6, 6); c.moveTo(6, -6); c.lineTo(-6, 6); c.stroke();
+  for (const [x, y] of [[-7, -7], [7, -7], [-7, 7], [7, 7]]) { c.beginPath(); c.arc(x, y, 3.3, 0, 7); c.stroke(); } c.fillRect(-3, -3, 6, 6);
+});
+ICONS.robot = (ctx, cx, cy, s, color) => base(ctx, cx, cy, s, color, (c) => {
+  c.fillStyle = color; c.beginPath(); c.roundRect(-3.5, -10, 7, 5, 1.5); c.fill(); c.fillRect(-5.5, -4, 11, 8); c.fillRect(-9.5, -3.5, 3, 7); c.fillRect(6.5, -3.5, 3, 7); c.fillRect(-4.8, 5, 3.4, 5.5); c.fillRect(1.4, 5, 3.4, 5.5);
+});
+ICONS.bomber = (ctx, cx, cy, s, color) => base(ctx, cx, cy, s, color, (c) => {
+  c.fillStyle = color; c.beginPath(); c.moveTo(0, -7); c.lineTo(11, 4.5); c.lineTo(7, 5.5); c.lineTo(4, 3.4); c.lineTo(0, 6.5); c.lineTo(-4, 3.4); c.lineTo(-7, 5.5); c.lineTo(-11, 4.5); c.closePath(); c.fill();
+});
+ICONS.titan = (ctx, cx, cy, s, color) => base(ctx, cx, cy, s, color, (c) => {
+  c.fillStyle = color; c.fillRect(-2.5, -11, 5, 3.5); c.beginPath(); c.moveTo(-7, -7); c.lineTo(7, -7); c.lineTo(5, 2); c.lineTo(-5, 2); c.closePath(); c.fill(); c.fillRect(-11, -7, 3, 9); c.fillRect(8, -7, 3, 9); c.fillRect(-5.5, 3, 4, 7); c.fillRect(1.5, 3, 4, 7); c.fillRect(-7, 9, 6, 2); c.fillRect(1, 9, 6, 2);
+});
+// 2D 화면의 편대 그림은 같은 계열 병종을 빌려 쓴다
+if (ICONS.mini) Object.assign(ICONS.mini, { missile: ICONS.mini.arty, sub: ICONS.mini.navy, drone: ICONS.mini.air, robot: ICONS.mini.armor, bomber: ICONS.mini.air, titan: ICONS.mini.armor });
 })();

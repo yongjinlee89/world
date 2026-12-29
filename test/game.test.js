@@ -364,6 +364,8 @@ test('전쟁은 비싸고 평화는 돈이 된다: 피로도·교역·저항·�
   g.rel[Dip.key(0, 1)].s = 'war';
   const popBefore = tcity.pop, trust2 = g.rel[Dip.key(0, 2)].trust;
   assert.ok(g.nuke('p0', tcity.id).ok);
+  assert.ok(tcity.hp > 0, '날아가는 동안은 피해가 없다');
+  g.time += 10; require('../src/strikes').tick(g);
   assert.strictEqual(tcity.hp, 0); assert.ok(tcity.pop <= popBefore / 2 + 1); assert.ok(tcity.unrest > 0);
   assert.ok(g.rel[Dip.key(0, 2)].trust < trust2, '세계 신뢰 하락');
   assert.ok(!g.nuke('p0', tcity.id).ok, '재사용 대기');

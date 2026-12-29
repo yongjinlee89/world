@@ -15,6 +15,7 @@ let resultDismissed = false;
 let lastThreat = 0, lastAlertAt = 0;
 
 function showAlert(me) {
+  if (HG.sound) HG.sound.play('alert');
   const a = $('#alert');
   const earmarked = me.pots.industry + me.pots.research + me.pots.military + me.pots.finance;
   const free = Math.max(0, Math.floor(me.cash - earmarked));
@@ -184,6 +185,7 @@ function renderTopbar(g) {
   if (me && !me.alive) { spec.classList.remove('hidden'); } else spec.classList.add('hidden');
   renderNews(g);
   if (me) renderDecision(g, me);
+  HG.renderHud(g, me);
   for (const b of $('#tb-speed').querySelectorAll('button')) { b.classList.toggle('active', Number(b.dataset.speed) === S.speed); b.disabled = !HG.isHost(); }
 }
 $('#tb-speed').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) HG.emit('setSpeed', { speed: Number(b.dataset.speed) }); });
@@ -446,6 +448,9 @@ function renderPolicy(g, me) {
   auto.onchange = () => HG.emit('setAutoReserve', { on: auto.checked });
 
   // ---- 자동 내각: 봇의 상황 대응을 내 국가에도
+  // ---- 채택한 국책
+  const cd = ensure(box, 'cardbox', () => {});
+  cd.innerHTML = me.cards.length ? `<h4>채택한 국책 ${me.cards.length}</h4><div class="chips">${me.cards.map((id) => { const c = HG.C.CARDS[id]; return `<span class="chip pc ${c.rarity}" title="${c.desc}">${c.icon} ${c.name}<small>${c.desc}</small></span>`; }).join('')}</div>` : '<h4>국책</h4><p class="hint">기술 2개를 익히면 첫 국책 카드를 고를 수 있습니다.</p>';
   const ac = ensure(box, 'autocab', (n) => {
     n.innerHTML = `<label class="row" style="gap:6px;cursor:pointer;margin:4px 0 10px"><input type="checkbox" id="ac-on" style="width:auto;margin:0"/> <span><b>자동 내각</b> <span class="hint">— 위협·국력·시간대에 따라 예산·교리·산업 비율을 6초마다 자동 조정합니다 (외교·투자 비중은 그대로). 켜 두면 슬라이더를 직접 만져도 곧 덮어씁니다.</span></span></label>`;
   });
@@ -722,8 +727,9 @@ function renderArmy(g, me) {
   // 위협 분석: 지금 내 도시를 치는 적 구성과, 국방부가 그에 맞춰 우선 편성할 병종
   let threatHtml = '<div class="hint" style="margin-top:6px">현재 내 도시를 위협하는 적이 없습니다.</div>';
   if (me.threat && me.threat.total > 0.3) {
-    const s = me.threat.share;
-    const parts = HG.C.UNIT_ORDER.filter((t) => s[t] > 0).sort((a, b) => s[b] - s[a]).map((t) => `${U[t].name.slice(0, 2)} ${s[t]}%`);
+    const raw = me.threat.share, s = { inf: 0, armor: 0, arty: 0, air: 0, navy: 0 };
+    for (const t of HG.C.UNIT_ORDER) s[U[t].fam] += raw[t] || 0; // 신병종은 계열로 묶어 조언한다
+    const parts = HG.C.UNIT_ORDER.filter((t) => raw[t] > 0).sort((a, b) => raw[b] - raw[a]).map((t) => `${U[t].name} ${raw[t]}%`);
     const counters = [];
     if (s.air >= 30) counters.push('방공포대', '항공전대', me.techs.includes('manpads') ? '보병(휴대방공)' : '휴대 방공 연구');
     if (s.armor >= 30) counters.push('항공전대', me.techs.includes('atgm') ? '보병(대전차)' : '포병');
@@ -738,7 +744,11 @@ function renderArmy(g, me) {
     ? Q.map((q, i) => { const secs = Math.ceil((U[q.t].cost * R.prodNeed * q.n * (1 - q.p / 100)) / Math.max(0.1, me.prod)); return `<div class="qrow"><span>${i === 0 ? '🏭' : '⏳'} ${U[q.t].name}${q.n > 1 ? ' ×' + q.n : ''}</span>${i === 0 ? `<div class="bar"><i style="width:${q.p}%;background:${me.color}"></i></div><span class="muted">약 ${secs}초</span>` : '<span class="muted">대기</span>'}</div>`; }).join('')
     : '<div class="hint">생산 중인 부대가 없습니다. 국방 금고가 차면 국방부가 계약합니다.</div>';
   const prodHtml = `<div class="box prod"><div class="title">🏭 병력 생산<span class="sz">생산력 ${fmt1(me.prod)}/초 · 대기열 ${Q.length}/${R.prodQueueMax}</span></div>${qHtml}<div class="hint" style="margin-top:4px">생산력 = 기본 ${R.prodBase} + 공장 1단계당 ${R.prodPerFactory} + 병영 1단계당 ${R.prodPerBarracks}. 돈을 먼저 내고, 생산력만큼씩 차례로 나옵니다 (보병 ${Math.round(U.inf.cost * R.prodNeed)} · 기갑 ${Math.round(U.armor.cost * R.prodNeed)} · 항공 ${Math.round(U.air.cost * R.prodNeed)} 포인트).</div></div>`;
-  head.innerHTML = `<h4>병력 ${mine.length} / ${HG.C.RULES.maxUnitsPerNation}</h4><div class="chips">${HG.C.UNIT_ORDER.map((t) => `<span class="chip" style="border-color:${U[t].tech && !me.techs.includes(U[t].tech) ? 'rgba(255,255,255,0.1)' : me.color}">${U[t].name} ${counts[t]} <span class="muted">T${me.tier[t]}${U[t].tech && !me.techs.includes(U[t].tech) ? ' 🔒' : ''}</span></span>`).join('')}</div>${prodHtml}${threatHtml}<p class="hint" style="margin-top:6px">국방 금고 ${fmt(me.pots.military)} · 유지비 합계는 국정 탭 참고. 행을 클릭하면 지도에서 찾고, 선택한 뒤 우클릭(길게 누르기)으로 직접 명령할 수 있습니다.</p>`;
+  head.innerHTML = `<h4>병력 ${mine.length} / ${HG.C.RULES.maxUnitsPerNation}</h4><div class="chips">${HG.C.UNIT_ORDER.map((t) => `<span class="chip" style="border-color:${U[t].tech && !me.techs.includes(U[t].tech) ? 'rgba(255,255,255,0.1)' : me.color}">${U[t].name} ${counts[t]} <span class="muted">T${me.tier[U[t].fam]}${U[t].tech && !me.techs.includes(U[t].tech) ? ` 🔒${HG.C.TECHS[U[t].tech].name}` : ''}</span></span>`).join('')}</div>${prodHtml}${threatHtml}<p class="hint" style="margin-top:6px">국방 금고 ${fmt(me.pots.military)} · 유지비 합계는 국정 탭 참고. 행을 클릭하면 지도에서 찾고, 선택한 뒤 우클릭(길게 누르기)으로 직접 명령할 수 있습니다.</p>`;
+  if (me.techs.includes('precision')) {
+    const w = el('div', 'box'); w.innerHTML = `<label class="row" style="gap:6px;cursor:pointer;margin:0"><input type="checkbox" style="width:auto;margin:0" ${me.autoStrike ? 'checked' : ''}/> <span><b>🚀 순항미사일을 국방부에 위임</b><br><span class="hint">공격 중인 도시에 국방 금고로 알아서 쏩니다 (1발 ${HG.C.RULES.strikeCost}). 끄면 적 도시를 눌러 직접 쏠 때만 씁니다.</span></span></label>`;
+    w.querySelector('input').onchange = (ev) => HG.emit('setAutoStrike', { on: ev.target.checked }); head.appendChild(w);
+  }
   const list = ensure(box, 'unit-list', () => {});
   list.innerHTML = '';
   const mLabel = { defend: '수비', expand: '확장', attack: '공격', manual: '직접' };
@@ -748,7 +758,7 @@ function renderArmy(g, me) {
     const cv = document.createElement('canvas'); cv.width = 48; cv.height = 48;
     const c2 = cv.getContext('2d'); (ICONS[u.t] || ICONS.inf)(c2, 24, 24, 40, me.color);
     row.appendChild(cv);
-    const mid = el('div'); mid.innerHTML = `<div>${U[u.t].name} <span class="muted small">T${me.tier[u.t]}</span></div><div class="sub">병력 ${u.s}% ${u.f ? '· <span class="down">교전 중</span>' : ''}</div>`;
+    const mid = el('div'); mid.innerHTML = `<div>${U[u.t].name} <span class="muted small">T${me.tier[U[u.t].fam]}</span></div><div class="sub">병력 ${u.s}% ${u.f ? '· <span class="down">교전 중</span>' : ''}</div>`;
     row.appendChild(mid);
     row.appendChild(el('span', 'mission ' + u.m, mLabel[u.m] || u.m));
     row.onclick = () => { HG.selected = { kind: 'unit', id }; HG.camera.x = u.x; HG.camera.y = u.y; renderSelection(); renderArmy(g, me); };
@@ -850,9 +860,9 @@ function renderSelection() {
     const n = HG.nationByIdx(u.o);
     const mine = me && u.o === me.idx;
     const mLabel = { defend: '수비', expand: '확장', attack: '공격', manual: '직접 명령' };
-    box.innerHTML = `<h3><span class="flag" style="background:${n.color};color:${n.color}"></span>${U[u.t].name} <span class="muted small">T${n.tier[u.t]}</span>${close}</h3>
+    box.innerHTML = `<h3><span class="flag" style="background:${n.color};color:${n.color}"></span>${U[u.t].name} <span class="muted small">T${n.tier[U[u.t].fam]}</span>${close}</h3>
       <div class="kv"><span class="k">소속</span><span class="v">${n.title}</span><span class="k">병력</span><span class="v">${u.s}%</span><span class="k">임무</span><span class="v">${mLabel[u.m] || u.m}${u.f ? ' · <span class="down">교전</span>' : ''}</span>
-      <span class="k">공/방/사거리</span><span class="v">${U[u.t].atk}/${U[u.t].def}/${U[u.t].range + (u.t === 'arty' ? n.techs.filter((t) => t === 'rocket' || t === 'precision').length : u.t === 'navy' ? n.techs.filter((t) => t === 'missileship').length : 0)}</span><span class="k">유지비</span><span class="v">${U[u.t].upkeep}/s</span></div>`;
+      <span class="k">공/방/사거리</span><span class="v">${U[u.t].atk}/${U[u.t].def}/${HG.unitRange(u)}</span><span class="k">유지비</span><span class="v">${U[u.t].upkeep}/s</span></div>`;
     if (mine) {
       const row = el('div', 'row'); row.style.marginTop = '8px';
       const b1 = el('button', 'primary', HG.ordering ? '지점을 클릭하세요…' : '직접 명령'); b1.onclick = () => HG.setOrdering(!HG.ordering); row.appendChild(b1);
@@ -875,6 +885,17 @@ function renderSelection() {
     if (c.cap) box.appendChild(el('p', 'hint', `⚠ ${HG.nationByIdx(c.cap.by).title}이(가) 점령 중 ${c.cap.p}%`));
     if (c.unrest > 0) box.appendChild(el('p', 'hint', `☢/✊ 저항·피폭 중 ${c.unrest}초 — 수입 0, 인구 감소. 아군 지상군이 주둔하면 2배 빨리 안정됩니다.`));
     if (me && c.o === me.idx) box.appendChild(el('p', 'hint', '건설은 산업부가 산업 정책 비율에 따라 자동으로 합니다.'));
+    // 순항미사일 (비축으로 직접 발사)
+    if (me && me.alive && c.o >= 0 && c.o !== me.idx && me.techs.includes('precision')) {
+      const R = HG.C.RULES, r = g.dip && g.dip.rel[relKey(me.idx, c.o)], ready = g.t >= (me.strikeReady || 0);
+      const free = me.cash - (me.pots.industry + me.pots.research + me.pots.military + me.pots.finance);
+      const b = el('button', 'danger', ready ? `🚀 순항미사일 (${fmt(R.strikeCost)})` : `🚀 재장전 ${mmss(me.strikeReady - g.t)}`);
+      b.disabled = !ready || !(r && r.s === 'war') || free < R.strikeCost;
+      const stop = me.techs.includes('hypersonic') ? 0 : Math.min(75, Math.round((c.b.aa * R.strikeAA + (n.techs.includes('orbital') ? R.strikeShield : 0)) * 100));
+      b.title = `도시 체력 약 ${Math.round(R.strikeCity * 100)}%와 주변 부대에 피해. 요격될 확률 ${stop}%. 발사할 때마다 상대 신뢰 −6.`;
+      b.onclick = () => HG.emit('strike', { city: c.id });
+      box.appendChild(b); box.appendChild(el('p', 'hint', `요격 확률 ${stop}% · 비축에서 지출`));
+    }
     if (me && me.alive && c.o >= 0 && c.o !== me.idx && me.techs.includes('nuke')) {
       const r = g.dip && g.dip.rel[relKey(me.idx, c.o)];
       const ready = g.t >= (me.nukeReady || 0);
@@ -907,7 +928,7 @@ function renderResult(S, g) {
     const li = el('li');
     const n = HG.nationByIdx(r.idx);
     const wonders = Object.values(g.projects || {}).filter((p) => p.d && p.o === r.idx).map((p) => HG.C.PROJECTS[p.id].icon).join('');
-    li.innerHTML = `<span class="flag" style="background:${n.color};color:${n.color};width:10px;height:10px;margin-right:6px;vertical-align:middle"></span><b>${r.title}</b> <span class="muted">${r.name}</span> — 국력 ${fmt(r.score)} ${wonders}<br><span class="muted small">도시 ${r.cities} · 영토 ${r.tiles} · 기술 ${r.techs} · 업적 ${(n.ach || []).length} · 격멸 ${r.kills} / 손실 ${r.losses} · 점령 ${r.captures}${r.alive ? '' : ' · 멸망'}</span>`;
+    li.innerHTML = `<span class="flag" style="background:${n.color};color:${n.color};width:10px;height:10px;margin-right:6px;vertical-align:middle"></span><b>${r.title}</b> <span class="muted">${r.name}</span> — 국력 ${fmt(r.score)} ${wonders}<br><span class="muted small">도시 ${r.cities} · 영토 ${r.tiles} · 기술 ${r.techs} · 업적 ${(n.ach || []).length} · 과제 ${r.quests || 0} · 유물 ${r.relics || 0} · 격멸 ${r.kills} / 손실 ${r.losses} · 점령 ${r.captures}${r.alive ? '' : ' · 멸망'}</span>`;
     ol.appendChild(li);
   }
   drawHistChart($('#result-chart'), g);

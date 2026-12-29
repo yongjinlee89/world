@@ -205,6 +205,9 @@ io.on('connection', (socket) => {
   socket.on('setAutoReserve', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.setAutoReserve(pid, p.on))));
   socket.on('setAutoCabinet', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.setAutoCabinet(pid, p.on))));
   socket.on('nuke', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.nuke(pid, p.city))));
+  socket.on('strike', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.strike(pid, p.city))));
+  socket.on('setAutoStrike', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.setAutoStrike(pid, p.on))));
+  socket.on('pickCard', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.pickCard(pid, p.id))));
   socket.on('setResearch', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.setResearchTarget(pid, p.tech || null))));
   socket.on('orderUnit', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.orderUnit(pid, p.unit, p.x, p.y))));
   socket.on('releaseUnit', withRoom((room, pid, p) => room.gameAction(pid, (g) => g.releaseUnit(pid, p.unit))));
